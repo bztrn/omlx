@@ -196,6 +196,26 @@ Five tracks that are buildable and checkable on Linux. Each has its own plan und
 | D Protocol units | thinking parser, tool-call parsers, stream filter, as pure Rust against goldens taken from the Python functions | E8: every golden case equal; random chunkings of the stream filter show no divergence |
 | E Engine spike | `omlx_engine.h` v0, a generic decoder and KV cache in C++ on the wheel's CPU `libmlx`, a Rust safe wrapper | E9: greedy token ids for a batch of 3 with staggered insert and remove equal mlx-lm's on tiny random weights; a foreign-thread call returns `OMLX_E_WRONG_THREAD` |
 
+### 10.1 Scope rulings for the first deliverable
+
+| # | Question | Ruling |
+|---|---|---|
+| R1 | Reference model for E9 | A plain-KV `llama`-type decoder with random weights generated locally. The oracle is the pinned mlx-lm (`mlx_lm.models.llama`, `BatchGenerator`). The six `prefill_contract` fixtures are hybrid or patched families and belong to P5 |
+| R2 | The E1 gate | `tests/integration/test_server_endpoints.py`, `tests/test_sse_keepalive.py`, `tests/test_api_auth.py`, `tests/test_server_queue_full_handler.py`. The app under test stays inside the pytest process, served by uvicorn on a Unix socket from a thread, so monkeypatches and mocks still apply. Only the front door is a separate process |
+| R3 | Model behind E2 and E7 | E2 goldens come from the existing HTTP suites with their mock engines. E7 uses a real MLX CPU model built locally: tiny random `llama` weights plus a synthetic tokenizer built with the `tokenizers` library and a chat template. Nothing is downloaded |
+| R4 | Dialects in track D | `omlx/api/thinking.py`, and in `omlx/api/tool_calling.py` the parsers and `ToolCallStreamFilter`. Parsers under `omlx/patches/` and the ones mlx-lm and mlx-vlm own are out of scope; their results keep arriving in `RequestOutput.tool_calls` |
+| R5 | Tokenizer inputs and recursive patterns in track D | Goldens are recorded at the function boundary; tokenizer-derived inputs are captured as data from the stub tokenizers the Python tests already use. Recursive patterns are written as scanners by hand. `fancy-regex` is allowed where a pattern needs look-around; PCRE2 is not |
+| R6 | Content of `omlx_engine.h` v0 | Only what is implemented: runtime init and memory, engine load, describe and free, sequence new and free, prefill, batch insert, decode step, batch remove, cache extract and restore. Grammar and embed are declared when they are implemented, with an ABI version bump |
+| R7 | Production switch in track A | In scope: `--worker`, `--uds`, `--supervisor-pid`, the peer-scope middleware, the `server.front_door` setting with its settings UI entry, and the exec in `omlx serve`. Worker mode itself reports the supervisor pid in `/health`, signals it on restart and stores it in the GPU power marker, so the proxy never rewrites a body. The binary is looked up next to `sys.executable`, then on `PATH`; when it is missing, `omlx serve` logs a warning and runs the Python server. `make native` builds it. Wheel, DMG and Homebrew packaging are Mac backlog |
+| R8 | Earlier probes | They lived in a scratch directory and are not on this branch. The OpenAPI snapshot is rebuilt in track B and the proxy in track A |
+| R9 | The shells in E4 | `login.html`, `dashboard.html` and `chat.html` in 12 languages. The comparison is at library level: the extractor records the context that `apps/omlx-web/omlx_web/routes.py` passes and the jinja2 output. The routes stay Python-owned |
+| R10 | Where EWP is served | On the pyhost socket under `/_engine/v1`, mounted only in worker mode. The front door answers 404 for any client path under `/_engine/`. In this deliverable only `omlx-conform` speaks EWP |
+| R11 | Reference environment | A Python 3.12 environment with `mlx[cpu]==0.32.5` and the pinned mlx-lm exists on the build machine. PyPI, crates.io, npm and public git are reachable; `huggingface.co` is not |
+
+A sixth track, F, follows the merge of A to E: mount EWP in worker mode, run E1, E2, E3 and E7 against a real pyhost
+with the tiny model, check that every operation in the OpenAPI snapshot has an owner in the route table, and drive
+the official `openai` and `@anthropic-ai/sdk` clients through the front door.
+
 ## 11. Verification
 
 - Unit goldens: Python functions are called in the reference environment and their inputs and outputs recorded as
