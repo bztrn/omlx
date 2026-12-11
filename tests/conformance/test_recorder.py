@@ -208,3 +208,47 @@ def test_replay_reports_a_seeded_mutation(socket_dir):
         '(message): text at /choices/0/delta/content golden "Ho there" != actual "Hi there"'
     ]
     assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
+
+
+@needs_conform
+def test_replay_reports_recorded_exchanges_no_test_requested(socket_dir):
+    lines = (GOLDEN_DIR / "test_sse_keepalive.jsonl").read_text(encoding="utf-8")
+    first = json.loads(lines.splitlines()[0])
+    extra = [
+        {**first, "seq": 7},
+        {**first, "test": "tests/test_sse_keepalive.py::TestGone::test_deleted"},
+    ]
+    (socket_dir / "test_sse_keepalive.jsonl").write_text(
+        lines + "".join(json.dumps(record) + "\n" for record in extra),
+        encoding="utf-8",
+    )
+    result = replay(socket_dir, "tests/test_sse_keepalive.py")
+    assert result.returncode == 1, result.stdout
+    diffs = [line for line in result.stdout.splitlines() if line.startswith("DIFF")]
+    assert diffs == [
+        "DIFF tests/test_sse_keepalive.py::TestGone::test_deleted: "
+        "recorded test did not run",
+        "DIFF tests/test_sse_keepalive.py::TestStreamingRoutesShareKeepaliveIdentity"
+        "::test_chat_completion_stream#7: recorded exchange was not requested",
+    ]
+    assert "omlx-http-replay: 2 exchanges, 2 differences, 0 not judged" in (
+        result.stdout
+    )
+
+
+@needs_conform
+def test_replay_does_not_judge_tests_a_selection_left_out():
+    selected = replay(
+        GOLDEN_DIR, "tests/test_sse_keepalive.py", "-k", "test_chat_completion_stream"
+    )
+    assert selected.returncode == 0, selected.stdout
+    assert "omlx-http-replay: 1 exchanges, 0 differences, 1 not judged" in (
+        selected.stdout
+    )
+    one = replay(
+        GOLDEN_DIR,
+        "tests/test_sse_keepalive.py::TestStreamingRoutesShareKeepaliveIdentity"
+        "::test_completion_stream",
+    )
+    assert one.returncode == 0, one.stdout
+    assert "omlx-http-replay: 1 exchanges, 0 differences, 1 not judged" in one.stdout
