@@ -116,6 +116,20 @@ def depth():
     return getattr(_state, "depth", 0)
 
 
+def describe_tools(tools):
+    """``tools`` as an external parser received it: ``None``, or its type name and
+    the 64-bit FNV-1a digest of its canonical wire JSON."""
+    if tools is None:
+        return None
+    canonical = json.dumps(
+        enc(tools), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    digest = 0xCBF29CE484222325
+    for byte in canonical.encode("utf-8"):
+        digest = ((digest ^ byte) * 0x100000001B3) % 2**64
+    return f"{type(tools).__name__}:{digest:016x}"
+
+
 class Replay:
     """External parser that answers from a transcript, in call order."""
 
@@ -129,7 +143,7 @@ class Replay:
             raise UnsupportedError("transcript exhausted")
         entry = self.entries[self.index]
         self.index += 1
-        if entry["text"] != text:
+        if entry["text"] != text or entry["tools"] != describe_tools(tools):
             raise UnsupportedError("transcript mismatch")
         if "raises" in entry:
             raise _RAISE[entry["raises"]]("replayed")
@@ -145,12 +159,13 @@ class Logged:
         self.__module__ = getattr(inner, "__module__", None)
 
     def __call__(self, text, tools=None):
+        entry = {"text": text, "tools": describe_tools(tools)}
         try:
             result = self.inner(text, tools)
         except Exception as exc:
-            self.log.append({"text": text, "raises": error_name(exc)})
+            self.log.append({**entry, "raises": error_name(exc)})
             raise
-        self.log.append({"text": text, "result": enc(result)})
+        self.log.append({**entry, "result": enc(result)})
         return result
 
 
@@ -215,12 +230,13 @@ class K2Hook:
         real = self.real
 
         def logged(text, tools=None):
+            entry = {"text": text, "tools": describe_tools(tools)}
             try:
                 cleaned, calls = real(text, tools)
             except Exception as exc:
-                log.append({"text": text, "raises": error_name(exc)})
+                log.append({**entry, "raises": error_name(exc)})
                 raise
-            log.append({"text": text, "result": enc([cleaned, calls])})
+            log.append({**entry, "result": enc([cleaned, calls])})
             return cleaned, calls
 
         self.module.parse_tool_groups = logged

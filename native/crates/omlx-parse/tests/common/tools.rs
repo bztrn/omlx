@@ -5,7 +5,7 @@ use omlx_parse::py::{PyErr, PyErrKind, PyValue};
 use omlx_parse::tools::{ExternalParsers, NativeParser, TokenizerProfile, ToolCall};
 use serde_json::{Value, json};
 
-use super::from_wire;
+use super::{from_wire, to_wire};
 
 /// The recorded tokenizer, or `None` for a `null` tokenizer.
 pub fn profile(w: &Value) -> Option<TokenizerProfile> {
@@ -25,6 +25,40 @@ pub fn profile(w: &Value) -> Option<TokenizerProfile> {
             _ => None,
         },
     })
+}
+
+// `json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"))`.
+fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", Value::String(k.clone()), canonical_json(&map[k])))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The extractor's `describe_tools`: `None`, or the type name and the 64-bit
+/// FNV-1a digest of the canonical wire JSON of `tools`.
+pub fn describe_tools(tools: Option<&PyValue>) -> Value {
+    let Some(tools) = tools else {
+        return Value::Null;
+    };
+    let digest = canonical_json(&to_wire(tools))
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    Value::String(format!("{}:{digest:016x}", tools.type_name()))
 }
 
 /// Answers external parser calls from recorded transcripts, in call order.
@@ -54,7 +88,12 @@ impl Replay {
         self.cursor.lock().expect("cursor lock").0 == self.native.len()
     }
 
-    fn answer(entries: &[Value], index: usize, text: &str) -> Result<PyValue, PyErr> {
+    fn answer(
+        entries: &[Value],
+        index: usize,
+        text: &str,
+        tools: Option<&PyValue>,
+    ) -> Result<PyValue, PyErr> {
         let entry = entries
             .get(index)
             .unwrap_or_else(|| panic!("no transcript entry {index} for {text:?}"));
@@ -62,6 +101,11 @@ impl Replay {
             entry["text"].as_str(),
             Some(text),
             "external call {index} text matches the transcript"
+        );
+        assert_eq!(
+            entry["tools"],
+            describe_tools(tools),
+            "external call {index} tools match the transcript"
         );
         if let Some(name) = entry.get("raises").and_then(Value::as_str) {
             let kind = PyErrKind::from_name(name).unwrap_or(PyErrKind::ValueError);
@@ -72,22 +116,22 @@ impl Replay {
 }
 
 impl ExternalParsers for Replay {
-    fn native(&self, text: &str, _tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
+    fn native(&self, text: &str, tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
         let index = {
             let mut cursor = self.cursor.lock().expect("cursor lock");
             cursor.0 += 1;
             cursor.0 - 1
         };
-        Self::answer(&self.native, index, text)
+        Self::answer(&self.native, index, text, tools)
     }
 
-    fn k2_groups(&self, text: &str, _tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
+    fn k2_groups(&self, text: &str, tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
         let index = {
             let mut cursor = self.cursor.lock().expect("cursor lock");
             cursor.1 += 1;
             cursor.1 - 1
         };
-        Self::answer(&self.k2, index, text)
+        Self::answer(&self.k2, index, text, tools)
     }
 }
 
