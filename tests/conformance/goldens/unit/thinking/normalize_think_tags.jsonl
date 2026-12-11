@@ -1,0 +1,4 @@
+{"args": {"text": "<think>reasoning</think>Answer"}, "out": "<think>reasoning</think>Answer"}
+{"args": {"text": "reasoning content</think>Answer"}, "out": "reasoning content</think>Answer"}
+{"args": {"text": "Hello"}, "out": "Hello"}
+{"args": {"text": "Strip ``<think>...</think>`` spans."}, "out": "Strip ``<think>...</think>`` spans."}

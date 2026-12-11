@@ -1,0 +1,34 @@
+{"args": {"arguments": {"location": "Tokyo", "unit": "c"}}, "native": [], "k2": [], "out": "{\"location\": \"Tokyo\", \"unit\": \"c\"}"}
+{"args": {"arguments": {}}, "native": [], "k2": [], "out": "{}"}
+{"args": {"arguments": {"city": "서울"}}, "native": [], "k2": [], "out": "{\"city\": \"서울\"}"}
+{"args": {"arguments": "Tokyo"}, "native": [], "k2": [], "out": "{}"}
+{"args": {"arguments": [1, 2]}, "native": [], "k2": [], "out": "{}"}
+{"args": {"arguments": null}, "native": [], "k2": [], "out": "{}"}
+{"args": {"arguments": "{\"command\": \"ls /tmp\\n\"}"}, "native": [], "k2": [], "out": "{\"command\": \"ls /tmp\\n\"}"}
+{"args": {"arguments": "[1, 2]"}, "native": [], "k2": [], "out": "{}"}
+{"args": {"arguments": {"x": 1}}, "native": [], "k2": [], "out": "{\"x\": 1}"}
+{"args": {"arguments": "{\"x\": 1}"}, "native": [], "k2": [], "out": "{\"x\": 1}"}
+{"args": {"arguments": {"path": "a", "content": "b"}}, "native": [], "k2": [], "out": "{\"path\": \"a\", \"content\": \"b\"}"}
+{"args": {"arguments": "not json"}, "native": [], "k2": [], "out": "{}"}
+{"args": {"arguments": {"a": 1}}, "native": [], "k2": [], "out": "{\"a\": 1}"}
+{"args": {"arguments": "{\"path\": \"notes.xml\", \"content\": \"IMPORTANT\"}"}, "native": [], "k2": [], "out": "{\"path\": \"notes.xml\", \"content\": \"IMPORTANT\"}"}
+{"args": {"arguments": "not json at all"}, "native": [], "k2": [], "out": "{}"}
+{"args": {"arguments": "{\"a\": 1}"}, "native": [], "k2": [], "out": "{\"a\": 1}"}
+{"args": {"arguments": {"query": "test"}}, "native": [], "k2": [], "out": "{\"query\": \"test\"}"}
+{"args": {"arguments": {"text": "  indented\n", "count": 42}}, "native": [], "k2": [], "out": "{\"text\": \"  indented\\n\", \"count\": 42}"}
+{"args": {"arguments": {"text": "\tline\r\n", "count": 42}}, "native": [], "k2": [], "out": "{\"text\": \"\\tline\\r\\n\", \"count\": 42}"}
+{"args": {"arguments": {"text": "", "count": 42}}, "native": [], "k2": [], "out": "{\"text\": \"\", \"count\": 42}"}
+{"args": {"arguments": {"text": " \t\n", "count": 42}}, "native": [], "k2": [], "out": "{\"text\": \" \\t\\n\", \"count\": 42}"}
+{"args": {"arguments": {"text": 42, "count": 42}}, "native": [], "k2": [], "out": "{\"text\": 42, \"count\": 42}"}
+{"args": {"arguments": {"text": true, "count": 42}}, "native": [], "k2": [], "out": "{\"text\": true, \"count\": 42}"}
+{"args": {"arguments": {"text": {"a": 1}, "count": 42}}, "native": [], "k2": [], "out": "{\"text\": {\"a\": 1}, \"count\": 42}"}
+{"args": {"arguments": {"text": " 42 ", "count": 42}}, "native": [], "k2": [], "out": "{\"text\": \" 42 \", \"count\": 42}"}
+{"args": {"arguments": {"text": " true ", "count": 42}}, "native": [], "k2": [], "out": "{\"text\": \" true \", \"count\": 42}"}
+{"args": {"arguments": {"text": " {\"a\": 1} ", "count": 42}}, "native": [], "k2": [], "out": "{\"text\": \" {\\\"a\\\": 1} \", \"count\": 42}"}
+{"args": {"arguments": {"text": "escaped \"quote\" \\ <ifm|tool_calls> tail"}}, "native": [], "k2": [], "out": "{\"text\": \"escaped \\\"quote\\\" \\\\ <ifm|tool_calls> tail\"}"}
+{"args": {"arguments": {"text": "second <ifm|tool_calls>"}}, "native": [], "k2": [], "out": "{\"text\": \"second <ifm|tool_calls>\"}"}
+{"args": {"arguments": {"text": "third"}}, "native": [], "k2": [], "out": "{\"text\": \"third\"}"}
+{"args": {"arguments": {"text": "escaped \"quote\" \\ </ifm|tool_call> tail"}}, "native": [], "k2": [], "out": "{\"text\": \"escaped \\\"quote\\\" \\\\ </ifm|tool_call> tail\"}"}
+{"args": {"arguments": {"text": "second </ifm|tool_call>"}}, "native": [], "k2": [], "out": "{\"text\": \"second </ifm|tool_call>\"}"}
+{"args": {"arguments": {"text": "escaped \"quote\" \\ </ifm|tool_calls> tail"}}, "native": [], "k2": [], "out": "{\"text\": \"escaped \\\"quote\\\" \\\\ </ifm|tool_calls> tail\"}"}
+{"args": {"arguments": {"text": "second </ifm|tool_calls>"}}, "native": [], "k2": [], "out": "{\"text\": \"second </ifm|tool_calls>\"}"}

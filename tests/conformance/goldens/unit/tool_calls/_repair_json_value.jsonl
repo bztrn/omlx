@@ -1,0 +1,3 @@
+{"args": {"val": "[{\"a\": [1, 2}]}"}, "native": [], "k2": [], "out": [{"a": [1, 2]}]}
+{"args": {"val": "{\"a\": \"unterminated"}, "native": [], "k2": [], "out": {"a": "unterminated"}}
+{"args": {"val": "not json at all"}, "native": [], "k2": [], "out": null}

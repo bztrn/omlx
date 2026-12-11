@@ -1,0 +1,2 @@
+{"args": {"text": "<|tool_call_start|>{\"name\": \"note_write\", \"arguments\": {\"body\": \"a <|tool_call_end|> b\"}}<|tool_call_end|>"}, "native": [], "k2": [], "out": {"$tuple": ["", [{"$call": ["note_write", "{\"body\": \"a <|tool_call_end|> b\"}"]}]]}}
+{"args": {"text": "<|tool_call_start|>f(x=1+1)<|tool_call_end|>"}, "native": [], "k2": [], "out": {"$tuple": ["", [{"$call": ["f", "{\"x\": \"1 + 1\"}"]}]]}}

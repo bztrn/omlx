@@ -1,0 +1,1 @@
+{"args": {"text": "a\n\n<｜DSML｜tool_calls>{\"name\":\"x\"}</｜DSML｜tool_calls>b", "tokenizer": {"tool_call_start": "<｜DSML｜tool_calls>", "tool_call_end": "</｜DSML｜tool_calls>"}}, "native": [], "k2": [], "out": "a\n\nb"}

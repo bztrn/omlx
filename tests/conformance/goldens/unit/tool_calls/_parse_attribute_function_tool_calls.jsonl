@@ -1,0 +1,2 @@
+{"args": {"text": "<function name=\"read\"><param name=\"path\">/workspace/TASK.md</param></function>", "tools": null}, "native": [], "k2": [], "out": {"$tuple": ["<function name=\"read\"><param name=\"path\">/workspace/TASK.md</param></function>", null]}}
+{"args": {"text": "<function name=\"read\"><param name=\"path\">/workspace/TASK.md</param></function>", "tools": []}, "native": [], "k2": [], "out": {"$tuple": ["<function name=\"read\"><param name=\"path\">/workspace/TASK.md</param></function>", null]}}
