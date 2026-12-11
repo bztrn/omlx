@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::headers::{PeerInfo, Scheme};
@@ -60,6 +61,17 @@ pub struct FrontDoor {
     upstream: Upstream,
     rules: &'static [RouteRule],
     timeouts: Timeouts,
+    shutdown: CancellationToken,
+    connections: Arc<watch::Sender<usize>>,
+}
+
+/// Counts one client connection as open until it is dropped.
+struct Open(Arc<watch::Sender<usize>>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 impl FrontDoor {
@@ -68,7 +80,26 @@ impl FrontDoor {
             upstream,
             rules,
             timeouts: Timeouts::default(),
+            shutdown: CancellationToken::new(),
+            connections: Arc::new(watch::Sender::new(0)),
         }
+    }
+
+    /// Ask every client connection to close: an idle one closes at once, a busy one
+    /// after the response in flight.
+    pub fn shut_down(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Resolve once no client connection is open.
+    pub async fn closed(&self) {
+        let mut count = self.connections.subscribe();
+        let _ = count.wait_for(|open| *open == 0).await;
+    }
+
+    fn open(&self) -> Open {
+        self.connections.send_modify(|count| *count += 1);
+        Open(self.connections.clone())
     }
 
     /// Use `timeouts` for client connections instead of the defaults.
@@ -121,7 +152,9 @@ pub async fn accept(listener: TcpListener, tls: Option<TlsAcceptor>, door: Arc<F
             }
         };
         let (tls, door) = (tls.clone(), door.clone());
+        let open = door.open();
         tokio::spawn(async move {
+            let _open = open;
             if let Err(error) = connection(stream, tls, door).await {
                 debug!(%error, "connection ended");
             }
@@ -151,7 +184,10 @@ async fn connection(
         }
         Some(acceptor) => {
             let handshake = acceptor.accept(stream);
-            let stream = tokio::time::timeout(door.timeouts.tls_handshake, handshake).await??;
+            let stream = tokio::select! {
+                accepted = tokio::time::timeout(door.timeouts.tls_handshake, handshake) => accepted??,
+                () = door.shutdown.cancelled() => return Ok(()),
+            };
             serve(
                 stream,
                 PeerInfo {
@@ -245,7 +281,7 @@ where
 {
     let activity = Arc::new(watch::Sender::new(Activity::default()));
     let idle = idle(activity.subscribe(), door.timeouts.keep_alive);
-    let timeouts = door.timeouts;
+    let (timeouts, shutdown) = (door.timeouts, door.shutdown.clone());
     let service = service_fn(move |request| {
         let door = door.clone();
         let answering = Answering::begin(&activity);
@@ -266,6 +302,7 @@ where
     tokio::select! {
         result = connection.as_mut() => return result,
         () = idle => {}
+        () = shutdown.cancelled() => {}
     }
     // Closes the connection now if it is idle, or after the response being written.
     connection.as_mut().graceful_shutdown();

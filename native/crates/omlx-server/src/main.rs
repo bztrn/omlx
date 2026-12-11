@@ -5,6 +5,7 @@ use std::future::pending;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
@@ -16,7 +17,10 @@ use omlx_server::serve::{self, FrontDoor};
 use omlx_server::supervisor::{self, Host};
 use omlx_server::tls;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinHandle;
 use tracing::Level;
+
+const DRAIN: Duration = Duration::from_secs(5);
 
 /// The oMLX front door: owns the listening sockets and forwards to an engine host.
 #[derive(Parser)]
@@ -57,6 +61,19 @@ fn level(name: &str) -> Level {
         "error" | "critical" => Level::ERROR,
         _ => Level::INFO,
     }
+}
+
+/// Stop accepting and ask the open client connections to close.
+fn stop_accepting(accepting: &mut Vec<JoinHandle<()>>, door: &FrontDoor) {
+    for task in accepting.drain(..) {
+        task.abort();
+    }
+    door.shut_down();
+}
+
+/// Give the client connections time to deliver what the host already answered.
+async fn drain(door: &FrontDoor) {
+    let _ = tokio::time::timeout(DRAIN, door.closed()).await;
 }
 
 async fn host_exit(host: &mut Option<Host>) -> std::io::Result<ExitStatus> {
@@ -149,18 +166,21 @@ async fn run(arguments: Arguments) -> anyhow::Result<()> {
             status = host_exit(&mut host) => {
                 let status = status?;
                 drop(host.take());
+                stop_accepting(&mut accepting, &door);
+                drain(&door).await;
                 supervisor::exit_like(status)
             }
             _ = terminate.recv() => Signal::SIGTERM,
             _ = interrupt.recv() => Signal::SIGINT,
         };
-        for task in accepting.drain(..) {
-            task.abort();
-        }
+        stop_accepting(&mut accepting, &door);
         listeners.clear();
         match &host {
             Some(host) => host.signal(received),
-            None => return Ok(()),
+            None => {
+                drain(&door).await;
+                return Ok(());
+            }
         }
     }
 }

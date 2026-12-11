@@ -3,25 +3,32 @@
 
 mod common;
 
+use std::convert::Infallible;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::routing::get;
+use futures_util::stream;
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill, killpg};
-use nix::unistd::Pid;
+use nix::sys::stat::Mode;
+use nix::unistd::{Pid, mkfifo};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{TcpStream, UnixListener};
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::Notify;
 
-use common::{PATIENCE, read_answer, serve_on};
+use common::{PATIENCE, read_answer, read_until, serve_on};
 
 struct Door {
     child: Child,
     output: Lines<BufReader<ChildStdout>>,
+    address: String,
 }
 
 impl Door {
@@ -66,7 +73,11 @@ impl Door {
             .spawn()
             .unwrap();
         let output = BufReader::new(child.stdout.take().unwrap()).lines();
-        Self { child, output }
+        Self {
+            child,
+            output,
+            address: String::new(),
+        }
     }
 
     async fn line(&mut self) -> String {
@@ -95,7 +106,8 @@ impl Door {
         let (mut others, mut starting) = (Vec::new(), false);
         while !starting || others.len() < count {
             let line = self.line().await;
-            if line.starts_with("Starting server at http://") {
+            if let Some(address) = line.strip_prefix("Starting server at http://") {
+                self.address = address.to_owned();
                 starting = true;
             } else if !line.starts_with("Binding server at http://") {
                 others.push(line);
@@ -317,6 +329,111 @@ async fn a_probe_stuck_on_a_silent_socket_gives_way_to_a_fresh_one() {
         Some(format!("Starting server at http://{address}"))
     );
     door.signal(Signal::SIGTERM);
+    assert_eq!(door.status().await.code(), Some(0));
+}
+
+/// A front door whose host, on SIGTERM, prints `stopping` and exits once a line arrives
+/// on the returned FIFO; its stand-in serves `/health` and a `/stream` that sends one
+/// event, then a second after the returned notification.
+async fn stopping_door(directory: &Path) -> (Door, Strays, PathBuf, Arc<Notify>) {
+    let socket = directory.join("host.sock");
+    let fifo = directory.join("exit.fifo");
+    mkfifo(&fifo, Mode::S_IRWXU).unwrap();
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let app = Router::new()
+        .route("/health", get(|| async { "up" }))
+        .route(
+            "/stream",
+            get(move || async move {
+                Body::from_stream(stream::unfold(0u8, move |step| {
+                    let gate = gate.clone();
+                    async move {
+                        match step {
+                            0 => {
+                                Some((Ok::<_, Infallible>(Bytes::from_static(b"data: one\n\n")), 1))
+                            }
+                            1 => {
+                                gate.notified().await;
+                                Some((Ok(Bytes::from_static(b"data: two\n\n")), 2))
+                            }
+                            _ => None,
+                        }
+                    }
+                }))
+            }),
+        );
+    serve_on(&socket, app);
+    let script = format!(
+        "sleep 600 & trap \"kill $!; echo stopping; read line < '{}'; exit 0\" TERM; echo $$; wait",
+        fifo.display()
+    );
+    let mut door = Door::start(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--upstream-uds",
+        socket.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ]);
+    let printed = door.started(1).await;
+    let strays = strays(&printed[0]);
+    (door, strays, fifo, release)
+}
+
+/// Read until the front door closes `stream`, well before the 5 s keep-alive timeout would.
+async fn closed(stream: &mut TcpStream) -> String {
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut received))
+        .await
+        .expect("the front door kept the connection open")
+        .unwrap();
+    String::from_utf8(received).unwrap()
+}
+
+#[tokio::test]
+async fn shutdown_closes_an_idle_keep_alive_connection() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut door, _strays, fifo, _release) = stopping_door(directory.path()).await;
+    let mut client = TcpStream::connect(&door.address).await.unwrap();
+    client
+        .write_all(b"GET /health HTTP/1.1\r\nhost: testserver\r\n\r\n")
+        .await
+        .unwrap();
+    let answer = read_answer(&mut client).await;
+    assert_eq!((answer.status, answer.body.as_str()), (200, "up"));
+
+    door.signal(Signal::SIGTERM);
+    assert_eq!(door.line().await, "stopping");
+    assert_eq!(closed(&mut client).await, "");
+    tokio::fs::write(&fifo, "exit\n").await.unwrap();
+    assert_eq!(door.status().await.code(), Some(0));
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_stream_in_flight_finish() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut door, _strays, fifo, release) = stopping_door(directory.path()).await;
+    let mut client = TcpStream::connect(&door.address).await.unwrap();
+    client
+        .write_all(b"GET /stream HTTP/1.1\r\nhost: testserver\r\n\r\n")
+        .await
+        .unwrap();
+    let mut text = String::new();
+    read_until(&mut client, &mut text, "data: one\n\n").await;
+
+    door.signal(Signal::SIGTERM);
+    assert_eq!(door.line().await, "stopping");
+    release.notify_one();
+    text.push_str(&closed(&mut client).await);
+    let (_, body) = text.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        body,
+        "B\r\ndata: one\n\n\r\nB\r\ndata: two\n\n\r\n0\r\n\r\n"
+    );
+    tokio::fs::write(&fifo, "exit\n").await.unwrap();
     assert_eq!(door.status().await.code(), Some(0));
 }
 
