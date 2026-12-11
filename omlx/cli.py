@@ -202,8 +202,12 @@ def _is_local_address(host: str) -> bool:
 _UDS_PATH_LIMIT = 103
 
 
-def _front_door_command(settings, http_hosts, bind_hosts) -> list[str] | None:
-    """Build the command that hands this process over to the native front door.
+def _worker_socket(settings) -> Path:
+    return Path(settings.base_path) / "run" / f"pyhost-{settings.server.port}.sock"
+
+
+def _front_door_binary(settings) -> Path | None:
+    """Find the native front door that `omlx serve` hands this process over to.
 
     Returns None when ``server.front_door`` is not ``native`` or the front door
     cannot be used; the Python server then listens itself.
@@ -211,10 +215,8 @@ def _front_door_command(settings, http_hosts, bind_hosts) -> list[str] | None:
     # tests/test_cli.py runs serve_command with SimpleNamespace settings without it.
     if getattr(settings.server, "front_door", "python") != "native":
         return None
-    from .integrations.base import bracket_host
-
     binary = Path(sys.executable).with_name("omlx-server")
-    if not binary.is_file():
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
         found = shutil.which("omlx-server")
         if found is None:
             print(
@@ -223,11 +225,19 @@ def _front_door_command(settings, http_hosts, bind_hosts) -> list[str] | None:
             )
             return None
         binary = Path(found)
-    run_dir = Path(settings.base_path) / "run"
-    uds = run_dir / f"pyhost-{settings.server.port}.sock"
+    uds = _worker_socket(settings)
     if len(os.fsencode(uds)) > _UDS_PATH_LIMIT:
         print(f"Warning: {uds} is too long for a Unix socket; using the Python server")
         return None
+    return binary
+
+
+def _front_door_command(binary, settings, http_hosts, bind_hosts) -> list[str]:
+    """Build the command that hands this process over to the native front door."""
+    from .integrations.base import bracket_host
+
+    uds = _worker_socket(settings)
+    run_dir = uds.parent
     # Only this user may reach the worker: it trusts the peer address it is told.
     run_dir.mkdir(parents=True, exist_ok=True)
     run_dir.chmod(0o700)
@@ -352,7 +362,12 @@ def serve_command(args):
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
-    runtime_failure = _activate_runtimes(settings)
+    # An exec skips atexit and the boot record of latest transformers with it:
+    # the worker the front door starts activates the runtimes instead.
+    front_door = None
+    if not worker and not getattr(args, "no_front_door", False):
+        front_door = _front_door_binary(settings)
+    runtime_failure = "" if front_door else _activate_runtimes(settings)
 
     # The native ANE compile-cache gate reads this env var once, at the first
     # compile, so it must be exported before any engine loads. setdefault
@@ -490,11 +505,21 @@ def serve_command(args):
             bind_hosts.remove(h)
     tls_enabled = settings.tls.enabled and not worker
     http_hosts = ["127.0.0.1"] if tls_enabled else bind_hosts
-    if not worker:
-        front_door = _front_door_command(settings, http_hosts, bind_hosts)
-        if front_door:
-            sys.stdout.flush()
-            os.execv(front_door[0], front_door)
+    if front_door:
+        command = _front_door_command(front_door, settings, http_hosts, bind_hosts)
+        sys.stdout.flush()
+        try:
+            os.execv(command[0], command)
+        except OSError as error:
+            print(
+                f"Warning: {front_door} could not be started ({error}); "
+                "using the Python server",
+                flush=True,
+            )
+        # Start over: the steps above imported transformers before the runtimes
+        # were activated, and the Python server activates them first.
+        restart = [sys.executable, *sys.orig_argv[1:], "--no-front-door"]
+        os.execv(restart[0], restart)
     for h in http_hosts:
         print(f"Binding server at http://{bracket_host(h)}:{settings.server.port}")
     # uvicorn does not support "trace" — map to "debug" for its internal logging
@@ -1611,6 +1636,10 @@ Example directory structure:
     serve_parser.add_argument("--uds", type=str, default=None, help=argparse.SUPPRESS)
     serve_parser.add_argument(
         "--supervisor-pid", type=int, default=None, help=argparse.SUPPRESS
+    )
+    # Added when the front door could not be executed: serve without it this time.
+    serve_parser.add_argument(
+        "--no-front-door", action="store_true", help=argparse.SUPPRESS
     )
 
     # Launch command
