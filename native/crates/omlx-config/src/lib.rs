@@ -7,6 +7,7 @@ pub mod pyconv;
 pub mod pyjson;
 pub mod sections;
 pub mod settings;
+pub mod store;
 pub mod validate;
 
 pub use error::ConfigError;
