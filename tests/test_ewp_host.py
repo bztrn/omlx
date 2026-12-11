@@ -207,9 +207,13 @@ def parse_events(text: str) -> list[tuple[str, dict]]:
 def host_for(socket_dir):
     stack = []
 
-    def start(pool, keepalive_seconds: float = 10.0) -> Host:
+    def start(pool, keepalive_seconds: float = 10.0, resolve_sampling=None) -> Host:
         app = FastAPI()
-        app.include_router(create_ewp_router(lambda: pool, keepalive_seconds))
+        app.include_router(
+            create_ewp_router(
+                lambda: pool, keepalive_seconds, resolve_sampling=resolve_sampling
+            )
+        )
         socket = socket_dir / f"h{len(stack)}.sock"
         serving = serve_on_uds(app, socket)
         serving.__enter__()
@@ -296,6 +300,24 @@ def test_generation_stream_is_exact(host_for):
     names = [name for name, _ in host.events(request("g2"))]
     assert names == ["queued", "out", "out"]
     assert engine.calls[1][3] == {}
+
+
+def test_resolver_supplies_the_sampling_the_request_left_out(host_for):
+    engine = StubEngine([out("x", 1, finished=True)])
+    resolved = []
+
+    def resolve(model_id, explicit):
+        resolved.append((model_id, explicit))
+        return {"max_tokens": 4096, "temperature": 0.2, "top_p": 0.95, **explicit}
+
+    host = host_for(StubPool({"llm": engine}), resolve_sampling=resolve)
+    host.events(request("g1"))
+    host.events(request("g2", temperature=0, stop=["."]))
+    assert resolved == [("llm", {}), ("llm", {"temperature": 0.0, "stop": ["."]})]
+    assert [call[3] for call in engine.calls] == [
+        {"max_tokens": 4096, "temperature": 0.2, "top_p": 0.95},
+        {"max_tokens": 4096, "temperature": 0.0, "top_p": 0.95, "stop": ["."]},
+    ]
 
 
 def test_completion_input_and_unknown_fields(host_for):

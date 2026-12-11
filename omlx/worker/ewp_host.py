@@ -172,9 +172,16 @@ class _GenerationResponse(StreamingResponse):
 
 
 def create_ewp_router(
-    get_pool: Callable[[], EnginePool], keepalive_seconds: float = 10.0
+    get_pool: Callable[[], EnginePool],
+    keepalive_seconds: float = 10.0,
+    resolve_sampling: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> APIRouter:
-    """Return the EWP v1 routes served by the pool that ``get_pool`` returns."""
+    """Return the EWP v1 routes served by the pool that ``get_pool`` returns.
+
+    ``resolve_sampling`` takes a model id and the sampling fields a generation
+    set and returns the complete sampling keyword arguments for the engine.
+    Without it the engine receives only the fields the generation set.
+    """
     router = APIRouter(prefix=EWP_PREFIX, include_in_schema=False)
     aborts: dict[str, asyncio.Event] = {}
     late_releases: set[asyncio.Task[None]] = set()
@@ -245,6 +252,8 @@ def create_ewp_router(
             # The engine picks its own request id: a client may reuse an EWP id
             # while the engine still tears down the aborted run that carried it.
             kwargs = body.sampling.model_dump(exclude_none=True)
+            if resolve_sampling is not None:
+                kwargs = resolve_sampling(body.model, kwargs)
             if isinstance(body.input, _ChatInput):
                 if body.input.chat_template_kwargs is not None:
                     kwargs["chat_template_kwargs"] = body.input.chat_template_kwargs
