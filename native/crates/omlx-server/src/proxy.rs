@@ -17,6 +17,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 use tracing::debug;
@@ -114,9 +115,7 @@ impl Upstream {
             tokio::spawn(async move {
                 let _connection = connection;
                 if let (Ok(client), Ok(host)) = tokio::join!(client, host) {
-                    let (mut client, mut host) = (TokioIo::new(client), TokioIo::new(host));
-                    // Either side closing ends the tunnel; there is nobody to report an error to.
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut host).await;
+                    tunnel(TokioIo::new(client), TokioIo::new(host)).await;
                 }
             });
             return response.map(|_| empty());
@@ -167,6 +166,25 @@ impl Upstream {
             let _ = connection.with_upgrades().await;
         });
         Ok((sender, Connection(driver)))
+    }
+}
+
+/// Carry bytes both ways until either side ends; then close both. What was read from
+/// the ending side is delivered first. There is nobody to report an error to.
+async fn tunnel<C, H>(client: C, host: H)
+where
+    C: AsyncRead + AsyncWrite,
+    H: AsyncRead + AsyncWrite,
+{
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+    let (mut host_reader, mut host_writer) = tokio::io::split(host);
+    tokio::select! {
+        _ = tokio::io::copy(&mut host_reader, &mut client_writer) => {
+            let _ = client_writer.shutdown().await;
+        }
+        _ = tokio::io::copy(&mut client_reader, &mut host_writer) => {
+            let _ = host_writer.shutdown().await;
+        }
     }
 }
 
