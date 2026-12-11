@@ -13,6 +13,7 @@ publish.workspace = true
 omlx-ewp.workspace = true
 
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
