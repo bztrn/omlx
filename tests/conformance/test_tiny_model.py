@@ -18,7 +18,7 @@ from tests.conformance.tiny_model import (
 FILE_SHA256 = {
     "config.json": "bca2239f7484139a9c8e6295302d198a276c66593d30d1d792a67ce9616e2607",
     "model.safetensors": (
-        "50fc244a3e1556440052bb43db4b3518d0e081b990d50b6bd5456fd1a91cd6fe"
+        "8b6684a877c81dd4ec0ebf37860c77dc0c02c032a4c6ffd57c4948825e896c9e"
     ),
     "tokenizer.json": (
         "5f6a467cd2eff0e003ac5b2fbf12395e0c1c58f4e566fd43d48f6d4dac4244f1"
@@ -29,10 +29,10 @@ FILE_SHA256 = {
 }
 PROMPT = "<|bos|><|user|> hello world <|end|> <|assistant|>"
 PROMPT_IDS = [1, 5, 44, 45, 7, 6]
-GREEDY_IDS = [28, 56, 12, 50, 60, 12, 50, 60, 12, 66, 56, 56, 56, 56, 56, 56]
+GREEDY_IDS = [20, 68, 20, 20, 20, 10, 20, 10, 20, 20, 20, 56, 37, 10, 10, 49]
 GREEDY_TEXT = (
-    "uniform over echo assistant count echo assistant count echo what"
-    " over over over over over over"
+    "mike this mike mike mike charlie mike charlie mike mike mike over three"
+    " charlie charlie helpful"
 )
 
 

@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
 from mlx.utils import tree_flatten
 from mlx_lm.models import llama
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
@@ -127,16 +128,22 @@ def build_tiny_model(models_dir: Path, seed: int = 0) -> Path:
     folder = Path(models_dir) / MODEL_ID
     folder.mkdir(parents=True, exist_ok=True)
     args = model_args()
-    mx.random.seed(seed)
-    model = llama.Model(args)
-    weights = dict(tree_flatten(model.parameters()))
+    # numpy draws the weights so the bytes do not depend on the MLX device.
+    rng = np.random.Generator(np.random.PCG64(seed))
+    weights = {}
+    for name, parameter in tree_flatten(llama.Model(args).parameters()):
+        if name.endswith("norm.weight"):
+            values = np.ones(parameter.shape, dtype=np.float32)
+        else:
+            scale = np.float32(parameter.shape[-1] ** -0.5)
+            values = rng.standard_normal(parameter.shape, dtype=np.float32) * scale
+        weights[name] = values
     # Zero logits for the special tokens keep greedy decoding on plain words.
-    head = weights["lm_head.weight"]
-    weights["lm_head.weight"] = mx.concatenate(
-        [mx.zeros_like(head[: len(SPECIAL_TOKENS)]), head[len(SPECIAL_TOKENS) :]]
+    weights["lm_head.weight"][: len(SPECIAL_TOKENS)] = 0
+    mx.save_safetensors(
+        str(folder / "model.safetensors"),
+        {name: mx.array(values) for name, values in weights.items()},
     )
-    mx.eval(weights)
-    mx.save_safetensors(str(folder / "model.safetensors"), weights)
     config = {k: v for k, v in asdict(args).items() if v is not None}
     config["eos_token_id"] = SPECIAL_TOKENS.index("<|eos|>")
     config["bos_token_id"] = SPECIAL_TOKENS.index("<|bos|>")
