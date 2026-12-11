@@ -467,7 +467,9 @@ static OUTSIDE_SUBSET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-// `masked[start..end]` without surrounding whitespace, as a byte range.
+// `masked[start..end]` without surrounding whitespace, as a byte range. Masked
+// text is `src` with string bodies and comments blanked to ASCII spaces, so the
+// bounds are char boundaries of `src` too; callers still slice `src` with `get`.
 fn strip_bounds(masked: &str, start: usize, end: usize) -> (usize, usize) {
     let item = &masked[start..end];
     let lead = item.len() - py_lstrip(item).len();
@@ -492,11 +494,14 @@ fn opaque_argument(src: &str, masked: &str) -> Option<PyValue> {
 fn hermes_call_from_source(src: &str) -> Option<ToolCall> {
     let masked = mask_python_strings(src)?;
     let open = masked.find('(')?;
-    let close = masked
-        .len()
-        .checked_sub(1)
-        .filter(|&c| c > open && masked[c..] == *")")?;
-    let func_name = hermes_func_name(&parse_eval(&src[..open]).ok()?)?;
+    if !masked.ends_with(')') {
+        return None;
+    }
+    let close = masked.len() - 1;
+    if close <= open {
+        return None;
+    }
+    let func_name = hermes_func_name(&parse_eval(src.get(..open)?).ok()?)?;
     let items = split_top_level(&masked[open + 1..close])?;
     let last = items.len() - 1;
     let mut arguments = PyDict::new();
@@ -511,13 +516,13 @@ fn hermes_call_from_source(src: &str) -> Option<ToolCall> {
         let item = &masked[start..end];
         let Some(keyword) = HERMES_KEYWORD_RE.as_ref()?.captures(item) else {
             let stars = item.len() - item.trim_start_matches('*').len();
-            opaque_argument(&src[start + stars..end], &item[stars..])?;
+            opaque_argument(src.get(start + stars..end)?, &item[stars..])?;
             continue;
         };
         let key = keyword.get(1)?.as_str();
         let (value_start, value_end) = strip_bounds(&masked, start + keyword.get(2)?.end(), end);
         let value = opaque_argument(
-            &src[value_start..value_end],
+            src.get(value_start..value_end)?,
             &masked[value_start..value_end],
         )?;
         set_arg(&mut arguments, key, value);
@@ -547,7 +552,7 @@ fn hermes_fallback(content: &str) -> Vec<ToolCall> {
     match inner {
         Some(items) => items
             .into_iter()
-            .filter_map(|(start, end)| hermes_element(py_strip(&content[start + 1..end + 1])))
+            .filter_map(|(start, end)| hermes_element(py_strip(content.get(start + 1..end + 1)?)))
             .collect(),
         None => hermes_element(content).into_iter().collect(),
     }

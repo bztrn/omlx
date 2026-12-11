@@ -103,3 +103,47 @@ fn sanitize_tool_call_markup_goldens() {
         )))
     });
 }
+
+fn parse_untyped(payload: &str) -> (String, Option<Vec<(String, String)>>) {
+    let text = format!("<|tool_call_start|>{payload}<|tool_call_end|>");
+    let (cleaned, calls) = parse_tool_calls(
+        &text,
+        None,
+        None,
+        &Replay::new(&Value::Null, &Value::Null),
+        None,
+    );
+    let calls = calls.map(|calls| {
+        calls
+            .into_iter()
+            .map(|c| (c.name, c.arguments))
+            .collect::<Vec<_>>()
+    });
+    (cleaned, calls)
+}
+
+#[test]
+fn hermes_payload_ending_in_a_multi_byte_char_after_an_open_paren_gives_no_call() {
+    assert_eq!(parse_untyped("(\u{30d1}\u{30ea}"), (String::new(), None));
+    assert_eq!(parse_untyped("f(x)\u{e9}"), (String::new(), None));
+}
+
+#[test]
+fn hermes_call_with_a_multi_byte_comment_keeps_its_arguments() {
+    let f_a1 = Some(vec![("f".to_owned(), r#"{"a": 1}"#.to_owned())]);
+    assert_eq!(
+        parse_untyped("f(a=1, # \u{30b3}\u{30e1}\u{30f3}\u{30c8}\n)"),
+        (String::new(), f_a1.clone())
+    );
+    assert_eq!(
+        parse_untyped("f(a=1) # \u{30b3}\u{30e1}\u{30f3}\u{30c8}"),
+        (String::new(), f_a1)
+    );
+    assert_eq!(
+        parse_untyped("f(a=lambda: 1 # \u{e9}\n)"),
+        (
+            String::new(),
+            Some(vec![("f".to_owned(), r#"{"a": "lambda: 1"}"#.to_owned())])
+        )
+    );
+}
