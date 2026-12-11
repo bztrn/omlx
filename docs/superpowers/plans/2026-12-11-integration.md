@@ -1,5 +1,4 @@
 # Integration (Track F) Implementation Plan
-DRAFT - tasks being written
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -41,7 +40,7 @@ Owned paths (touch nothing else; `.superpowers/` is git-excluded scratch):
 Merge facts this plan relies on (state of `claude/native-rewrite` at `31615f3`, which includes the second front-door fix wave; the plan was replayed on it):
 
 - `omlx/worker/ewp_host.py`: `create_ewp_router(get_pool: Callable[[], EnginePool], keepalive_seconds: float = ..., resolve_sampling: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None) -> APIRouter`, prefix `/_engine/v1`, `include_in_schema=False`. `hello` answers `{"ewp": 1, "host": "python", "pid": os.getpid(), "mlx": mx.__version__, "families": ["*"], "capabilities": [...]}`.
-- `omlx serve --worker --uds PATH --supervisor-pid PID` serves on the Unix socket through `omlx.worker.peer_scope.WorkerConfig`, bound by `omlx.cli._bind_worker_socket(uds, **options) -> (config, sockets)`. With `server.front_door = "native"`, `omlx serve` execs `omlx-server` (same pid), found next to `sys.executable` first and on `PATH` second; the worker socket is `<base>/run/pyhost-<port>.sock`. Since the second fix wave the front door may have a second child, a hidden reaper that kills the worker's process group when the front door disappears; process-tree checks in this plan therefore collect every child of the front door instead of assuming one.
+- `omlx serve --worker --uds PATH --supervisor-pid PID` serves on the Unix socket through `omlx.worker.peer_scope.WorkerConfig`, bound by `omlx.cli._bind_worker_socket(uds, **options) -> (config, sockets)`. With `server.front_door = "native"`, `omlx serve` execs `omlx-server` (same pid), found next to `sys.executable` first and on `PATH` second; the worker socket is `<base>/run/pyhost-<port>.sock`. Since the second fix wave the front door has two children, the worker and a hidden reaper that kills the worker's process group when the front door disappears (both carry the process title `omlx-server`); process-tree checks in this plan therefore collect every child of the front door instead of assuming one.
 - `omlx-server` prints `Binding server at http://ADDR` and `Starting server at http://ADDR`, answers 404 to any client path under `/_engine`, forwards every other path to the worker.
 - `omlx-conform ewp --uds PATH --model ID` prints one line per check and `ewp conformance: N passed, M skipped, K failed`; exit 0 when nothing failed. `omlx-conform replay --base-url URL [--uds PATH] --goldens FILE --masks FILE [--emit FILE]` prints `DIFF ...` lines and `replay: N exchanges, K with differences`; exit 0 without differences, 1 with.
 - `tests/conformance/native_bin.py`: `native_binary(crate: str) -> Path` (cached; `cargo build --locked -p crate`; skip without cargo, fail on build error).
@@ -328,7 +327,7 @@ with
 - [ ] **Step 5: Run the tests to verify they pass**
 
 Run: `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_worker_app.py tests/test_worker_mode.py tests/test_ewp_host.py 2>&1 | grep -E "passed|failed"`
-Expected: `52 passed, 1 warning` (7 new, the rest from the two existing files, which must keep passing; if the second fix wave added tests to `tests/test_worker_mode.py` the count is higher, with no `failed`).
+Expected: `60 passed, 1 warning` at `31615f3` (7 new, the rest from the two existing files, which must keep passing).
 
 Run: `ruff check tests/conformance/test_integration_worker_app.py && ruff format --check tests/conformance/test_integration_worker_app.py`
 Expected: `All checks passed!` and `1 file already formatted`.
@@ -1175,7 +1174,7 @@ Scope item 5 and exit criterion F3. Design 7: a client that closes a stream must
 
 The second check of E3: `kill -9` of the front door ends the worker within 2 s (lifeline EOF; after the second fix wave also the reaper), measured with `pidfd_open` and `poll`, not sleeps. It records every child of the front door before the kill (worker, and the reaper once the fix wave is merged) and requires all of them to end.
 
-The numbers are reported as junit properties (`record_property`), not printed. In planning: medians direct 0.292 to 0.703 ms, front door 0.891 to 1.117 ms over three runs; worker gone 51 to 64 ms after `kill -9`.
+The numbers are reported as junit properties (`record_property`), not printed. In planning: medians direct 0.292 to 0.975 ms, front door 0.891 to 1.321 ms over four runs; worker gone 38 to 64 ms after `kill -9` (38 ms on `31615f3`, with the reaper).
 
 **Files:**
 - Create: `tests/conformance/probe_serve.py`
