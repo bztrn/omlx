@@ -52,6 +52,12 @@ std::string read_file(const std::filesystem::path& path) {
   return out.str();
 }
 
+std::string dtype_name(mx::Dtype dtype) {
+  std::ostringstream out;
+  out << dtype;
+  return out.str();
+}
+
 mx::array take_weight(WeightMap& weights, const std::string& name, const mx::Shape& shape) {
   auto it = weights.find(name);
   if (it == weights.end()) throw Error(OMLX_E_INVALID, "missing weight " + name);
@@ -63,10 +69,23 @@ mx::array take_weight(WeightMap& weights, const std::string& name, const mx::Sha
   return out;
 }
 
+// The KV cache dtype follows type promotion over all weights, so describe and
+// restore stay true only while every weight has the embedding dtype.
+mx::array take_weight(WeightMap& weights, const std::string& name, const mx::Shape& shape,
+                      mx::Dtype dtype) {
+  mx::array out = take_weight(weights, name, shape);
+  if (out.dtype() != dtype) {
+    throw Error(OMLX_UNSUPPORTED, "weight " + name + " is " + dtype_name(out.dtype()) +
+                                      " but the embedding is " + dtype_name(dtype));
+  }
+  return out;
+}
+
 nn::Linear take_linear(WeightMap& weights, const std::string& prefix, int out_dims,
-                       int in_dims, bool bias) {
-  nn::Linear layer{take_weight(weights, prefix + ".weight", {out_dims, in_dims}), std::nullopt};
-  if (bias) layer.bias = take_weight(weights, prefix + ".bias", {out_dims});
+                       int in_dims, bool bias, mx::Dtype dtype) {
+  nn::Linear layer{take_weight(weights, prefix + ".weight", {out_dims, in_dims}, dtype),
+                   std::nullopt};
+  if (bias) layer.bias = take_weight(weights, prefix + ".bias", {out_dims}, dtype);
   return layer;
 }
 
@@ -135,7 +154,7 @@ LlamaModel::LlamaModel(LlamaConfig config, nn::Embedding embed, std::vector<Bloc
       norm_(std::move(norm)),
       lm_head_(std::move(lm_head)),
       rope_{config.head_dim, config.rope_traditional, config.rope_theta, config.rope_scale},
-      scale_(1.0f / std::sqrt(static_cast<float>(config.head_dim))) {}
+      scale_(static_cast<float>(std::pow(static_cast<double>(config.head_dim), -0.5))) {}
 
 LlamaModel LlamaModel::load(const std::string& model_dir) {
   namespace fs = std::filesystem;
@@ -168,32 +187,34 @@ LlamaModel LlamaModel::load(const std::string& model_dir) {
   const int q_dims = c.num_attention_heads * c.head_dim;
   const int kv_dims = c.num_key_value_heads * c.head_dim;
   nn::Embedding embed{take_weight(weights, "model.embed_tokens.weight", {c.vocab_size, h})};
+  const mx::Dtype dtype = embed.weight.dtype();
+  if (dtype != mx::float32 && dtype != mx::float16 && dtype != mx::bfloat16) {
+    throw Error(OMLX_UNSUPPORTED, "weights must be float32, float16 or bfloat16");
+  }
   std::vector<Block> blocks;
   for (int i = 0; i < c.num_hidden_layers; ++i) {
     std::string p = "model.layers." + std::to_string(i);
     blocks.push_back(Block{
-        take_linear(weights, p + ".self_attn.q_proj", q_dims, h, c.attention_bias),
-        take_linear(weights, p + ".self_attn.k_proj", kv_dims, h, c.attention_bias),
-        take_linear(weights, p + ".self_attn.v_proj", kv_dims, h, c.attention_bias),
-        take_linear(weights, p + ".self_attn.o_proj", h, q_dims, c.attention_bias),
-        take_linear(weights, p + ".mlp.gate_proj", c.intermediate_size, h, c.mlp_bias),
-        take_linear(weights, p + ".mlp.down_proj", h, c.intermediate_size, c.mlp_bias),
-        take_linear(weights, p + ".mlp.up_proj", c.intermediate_size, h, c.mlp_bias),
-        nn::RMSNorm{take_weight(weights, p + ".input_layernorm.weight", {h}), c.rms_norm_eps},
-        nn::RMSNorm{take_weight(weights, p + ".post_attention_layernorm.weight", {h}),
+        take_linear(weights, p + ".self_attn.q_proj", q_dims, h, c.attention_bias, dtype),
+        take_linear(weights, p + ".self_attn.k_proj", kv_dims, h, c.attention_bias, dtype),
+        take_linear(weights, p + ".self_attn.v_proj", kv_dims, h, c.attention_bias, dtype),
+        take_linear(weights, p + ".self_attn.o_proj", h, q_dims, c.attention_bias, dtype),
+        take_linear(weights, p + ".mlp.gate_proj", c.intermediate_size, h, c.mlp_bias, dtype),
+        take_linear(weights, p + ".mlp.down_proj", h, c.intermediate_size, c.mlp_bias, dtype),
+        take_linear(weights, p + ".mlp.up_proj", c.intermediate_size, h, c.mlp_bias, dtype),
+        nn::RMSNorm{take_weight(weights, p + ".input_layernorm.weight", {h}, dtype),
+                    c.rms_norm_eps},
+        nn::RMSNorm{take_weight(weights, p + ".post_attention_layernorm.weight", {h}, dtype),
                     c.rms_norm_eps},
     });
   }
-  nn::RMSNorm norm{take_weight(weights, "model.norm.weight", {h}), c.rms_norm_eps};
+  nn::RMSNorm norm{take_weight(weights, "model.norm.weight", {h}, dtype), c.rms_norm_eps};
   std::optional<nn::Linear> lm_head;
-  if (!c.tie_word_embeddings) lm_head = take_linear(weights, "lm_head", c.vocab_size, h, false);
+  if (!c.tie_word_embeddings) {
+    lm_head = take_linear(weights, "lm_head", c.vocab_size, h, false, dtype);
+  }
   if (!weights.empty()) {
     throw Error(OMLX_E_INVALID, "unexpected weight " + weights.begin()->first);
-  }
-
-  mx::Dtype dtype = embed.weight.dtype();
-  if (dtype != mx::float32 && dtype != mx::float16 && dtype != mx::bfloat16) {
-    throw Error(OMLX_UNSUPPORTED, "weights must be float32, float16 or bfloat16");
   }
   return LlamaModel(c, std::move(embed), std::move(blocks), std::move(norm), std::move(lm_head));
 }

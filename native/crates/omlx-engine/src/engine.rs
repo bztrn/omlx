@@ -188,6 +188,7 @@ impl Engine {
 
     /// One decode step for every row. A row whose event carries a finish
     /// reason has left the batch; [`Engine::remove`] hands its sequence back.
+    /// A failed step leaves the batch and every row as they were.
     pub fn decode_step(&mut self) -> Result<Vec<TokenEvent<'_>>, Error> {
         let cap = self.batch_len();
         self.events.clear();
@@ -286,7 +287,7 @@ pub struct Sequence {
 
 impl Sequence {
     /// Runs `tokens` through the model, appends them to the cache and returns
-    /// the number of tokens the cache holds.
+    /// the number of tokens the cache holds. On failure the cache is unchanged.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, Error> {
         let mut result = sys::omlx_prefill_result {
             struct_size: struct_size::<sys::omlx_prefill_result>(),
