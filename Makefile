@@ -5,7 +5,7 @@ KERNEL_BUILD_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; \
 	print(' '.join(repr(r) for r in reqs if r.startswith(('setuptools', 'cmake', 'nanobind'))))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app native
+.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app native conformance
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -57,3 +57,9 @@ native:
 	bin="$$($(PYTHON) -c 'import pathlib, sys; print(pathlib.Path(sys.executable).parent)')" && \
 	install -m 0755 native/target/release/omlx-server "$$bin/omlx-server.tmp" && \
 	mv -f "$$bin/omlx-server.tmp" "$$bin/omlx-server"
+
+# Run the differential gates of the native rewrite (docs/native/README.md): the Rust tests of the
+# default crates and the Python conformance tests. Needs cargo; the official-client check needs node.
+conformance:
+	cd native && cargo test --locked
+	$(PYTHON) -m pytest -p no:cacheprovider -n 0 -q tests/conformance tests/test_ewp_host.py tests/test_worker_mode.py tests/test_front_door_routes.py tests/test_front_door_setting.py tests/test_front_door_plugin.py
