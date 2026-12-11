@@ -135,13 +135,13 @@ def test_record_and_replay_options_are_exclusive():
     assert "choose --omlx-http-record or --omlx-http-replay" in result.stderr
 
 
-def replay(golden_dir: Path, test_file: str) -> subprocess.CompletedProcess:
+def replay(golden_dir: Path, *test_files: str) -> subprocess.CompletedProcess:
     return run_pytest(
         "-p",
         "tests.conformance.recorder",
         f"--omlx-http-replay={golden_dir}",
         f"--omlx-conform={CONFORM}",
-        test_file,
+        *test_files,
     )
 
 
@@ -178,9 +178,17 @@ def test_replay_of_a_fresh_recording_has_no_difference(socket_dir):
 
 @needs_conform
 def test_replay_of_the_committed_goldens_has_no_difference():
-    result = replay(GOLDEN_DIR, "tests/test_sse_keepalive.py")
+    result = replay(
+        GOLDEN_DIR,
+        "tests/integration/test_server_endpoints.py",
+        "tests/test_sse_keepalive.py",
+        "tests/test_api_auth.py",
+        "tests/test_server_queue_full_handler.py",
+    )
+    diffs = [line for line in result.stdout.splitlines() if line.startswith("DIFF")]
+    assert diffs == []
+    assert "omlx-http-replay: 261 exchanges, 0 differences" in result.stdout
     assert result.returncode == 0, result.stdout
-    assert "omlx-http-replay: 2 exchanges, 0 differences" in result.stdout
 
 
 @needs_conform
