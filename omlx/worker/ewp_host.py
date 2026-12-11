@@ -141,6 +141,18 @@ async def _next_output(stream: AsyncIterator[Any]) -> Any:
         return None
 
 
+async def _keepalive_until(
+    task: asyncio.Future[Any], abort_wait: asyncio.Future[Any], seconds: float
+) -> AsyncIterator[bytes]:
+    while True:
+        done, _ = await asyncio.wait(
+            {task, abort_wait}, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
+        )
+        if done:
+            return
+        yield b": ka\n\n"
+
+
 class _GenerationResponse(StreamingResponse):
     """An event stream that reports its end, even when it never started."""
 
@@ -165,6 +177,7 @@ def create_ewp_router(
     """Return the EWP v1 routes served by the pool that ``get_pool`` returns."""
     router = APIRouter(prefix=EWP_PREFIX, include_in_schema=False)
     aborts: dict[str, asyncio.Event] = {}
+    late_releases: set[asyncio.Task[None]] = set()
 
     @router.get("/hello")
     async def hello() -> dict[str, Any]:
@@ -182,16 +195,43 @@ def create_ewp_router(
     ) -> AsyncIterator[bytes]:
         pool = get_pool()
         stream: AsyncIterator[Any] | None = None
+        load: asyncio.Task[Any] | None = None
         pending: asyncio.Task[Any] | None = None
         abort_wait = asyncio.ensure_future(abort.wait())
         leased = False
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+
+        def aborted() -> bytes:
+            return _sse(
+                "out",
+                {
+                    "new_text": "",
+                    "finished": True,
+                    "finish_reason": "abort",
+                    **usage,
+                    "tool_calls": None,
+                },
+            )
+
+        def release_late(task: asyncio.Task[Any]) -> None:
+            if task.cancelled() or task.exception() is not None:
+                return
+            release = asyncio.ensure_future(pool.release_engine(body.model))
+            late_releases.add(release)
+            release.add_done_callback(late_releases.discard)
+
         try:
             yield _sse("queued", {"id": body.id, "model": body.model})
             entry = pool.get_entry(body.model)
             if entry is not None and entry.engine is None:
                 yield _sse("loading", {"model": body.model})
-            engine = await pool.get_engine(body.model, _lease=True)
+            load = asyncio.ensure_future(pool.get_engine(body.model, _lease=True))
+            async for comment in _keepalive_until(load, abort_wait, keepalive_seconds):
+                yield comment
+            if not load.done():
+                yield aborted()
+                return
+            engine = load.result()
             leased = True
             if isinstance(engine, BaseNonStreamingEngine):
                 yield _sse(
@@ -215,26 +255,12 @@ def create_ewp_router(
                 stream = engine.stream_generate(body.input.prompt, **kwargs)
             while True:
                 pending = asyncio.ensure_future(_next_output(stream))
-                while True:
-                    done, _ = await asyncio.wait(
-                        {pending, abort_wait},
-                        timeout=keepalive_seconds,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if done:
-                        break
-                    yield b": ka\n\n"
-                if pending not in done:
-                    yield _sse(
-                        "out",
-                        {
-                            "new_text": "",
-                            "finished": True,
-                            "finish_reason": "abort",
-                            **usage,
-                            "tool_calls": None,
-                        },
-                    )
+                async for comment in _keepalive_until(
+                    pending, abort_wait, keepalive_seconds
+                ):
+                    yield comment
+                if not pending.done():
+                    yield aborted()
                     return
                 output = pending.result()
                 pending = None
@@ -270,6 +296,8 @@ def create_ewp_router(
             # Starlette's cancelled response scope would cancel this cleanup again.
             with anyio.CancelScope(shield=True):
                 abort_wait.cancel()
+                if load is not None and not leased:
+                    load.add_done_callback(release_late)
                 if pending is not None and not pending.done():
                     pending.cancel()
                     await asyncio.wait({pending})

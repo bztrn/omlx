@@ -120,6 +120,8 @@ class StubPool:
         self.engines = engines
         self.entries = {model_id: StubEntry() for model_id in engines}
         self.load_error: Exception | None = None
+        self.load_gate: Gate | None = None
+        self.released = threading.Event()
         self.unload_result: bool | Exception = True
         self.unloads: list[tuple] = []
 
@@ -132,12 +134,15 @@ class StubPool:
             raise ModelNotFoundError(model_id, sorted(self.entries))
         if self.load_error is not None:
             raise self.load_error
+        if self.load_gate is not None:
+            await self.load_gate.wait()
         entry.engine = self.engines[model_id]
         entry.in_use += int(_lease)
         return entry.engine
 
     async def release_engine(self, model_id) -> None:
         self.entries[model_id].in_use -= 1
+        self.released.set()
 
     def get_status(self):
         return {
@@ -446,6 +451,40 @@ def test_keepalive_comment_while_the_engine_is_silent(host_for):
     assert frames[2] == ": ka"
     assert frames[-2].startswith("event: out")
     assert set(frames[2:-2]) == {": ka"}
+
+
+def test_keepalive_and_delete_while_the_model_loads(host_for):
+    engine = StubEngine([out("x", 1, finished=True)])
+    pool = StubPool({"llm": engine})
+    pool.load_gate = Gate()
+    host = host_for(pool, keepalive_seconds=0.01)
+    with host.client.stream(
+        "POST", f"{PREFIX}/generations", json=request("g1")
+    ) as live:
+        received = ""
+        for chunk in live.iter_text():
+            if not received.endswith(": ka\n\n") and (received + chunk).endswith(
+                ": ka\n\n"
+            ):
+                deleted = host.client.delete(f"{PREFIX}/generations/g1")
+                assert deleted.status_code == 204
+            received += chunk
+    frames = received.split("\n\n")
+    assert frames[:3] == [
+        'event: queued\ndata: {"id":"g1","model":"llm"}',
+        'event: loading\ndata: {"model":"llm"}',
+        ": ka",
+    ]
+    assert set(frames[2:-2]) == {": ka"}
+    assert frames[-2:] == [
+        'event: out\ndata: {"new_text":"","finished":true,"finish_reason":"abort",'
+        '"prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"tool_calls":null}',
+        "",
+    ]
+    assert pool.entries["llm"].in_use == 0
+    pool.load_gate.open()
+    assert pool.released.wait(10)
+    assert (pool.entries["llm"].in_use, engine.calls) == (0, [])
 
 
 def test_delete_ends_a_blocked_generation_with_abort(host_for):
