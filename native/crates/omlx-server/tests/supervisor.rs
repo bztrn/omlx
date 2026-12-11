@@ -4,11 +4,14 @@
 mod common;
 
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
-use nix::sys::signal::{Signal, kill};
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
@@ -29,6 +32,24 @@ impl Door {
             "127.0.0.1:0",
             "--upstream-uds",
             "/nonexistent/host.sock",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+    }
+
+    /// Start the binary with `script` as the engine host and a stand-in serving `/health` at `socket`.
+    fn serving(socket: &Path, script: &str) -> Self {
+        serve_on(
+            socket,
+            Router::new().route("/health", get(|| async { "up" })),
+        );
+        Self::start(&[
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream-uds",
+            socket.to_str().unwrap(),
             "--",
             "sh",
             "-c",
@@ -67,6 +88,54 @@ impl Door {
         let id = self.child.id().unwrap();
         kill(Pid::from_raw(id.cast_signed()), signal).unwrap();
     }
+
+    /// Read lines until `Starting server` and `count` lines of the host have arrived, in any
+    /// order; the host's lines are returned.
+    async fn started(&mut self, count: usize) -> Vec<String> {
+        let (mut others, mut starting) = (Vec::new(), false);
+        while !starting || others.len() < count {
+            let line = self.line().await;
+            if line.starts_with("Starting server at http://") {
+                starting = true;
+            } else if !line.starts_with("Binding server at http://") {
+                others.push(line);
+            }
+        }
+        others
+    }
+
+    /// The reaper processes the front door started, found by their parent and hidden flag.
+    fn reapers(&self) -> Vec<Pid> {
+        let parent = self.child.id().unwrap().to_string();
+        let listing = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "args="])
+            .output()
+            .unwrap();
+        String::from_utf8(listing.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?;
+                let ppid = fields.next()?;
+                let reaper = ppid == parent && fields.any(|field| field == "--reap-host");
+                reaper.then(|| Pid::from_raw(pid.parse().unwrap()))
+            })
+            .collect()
+    }
+}
+
+/// The process group a host script leads; killed when the test ends so a failure leaves none behind.
+struct Strays(Pid);
+
+impl Drop for Strays {
+    fn drop(&mut self) {
+        let _ = killpg(self.0, Signal::SIGKILL);
+    }
+}
+
+fn strays(pid: &str) -> Strays {
+    Strays(Pid::from_raw(pid.parse().unwrap()))
 }
 
 #[tokio::test]
@@ -106,16 +175,74 @@ async fn termination_is_passed_to_the_host() {
 
 #[tokio::test]
 async fn the_host_reads_end_of_file_when_the_front_door_is_killed() {
-    let mut door = Door::with_host("echo ready; cat >/dev/null; echo lifeline closed");
+    // A child in its own process group survives the reaper and reports the end of the lifeline.
+    let mut door = Door::with_host(
+        "exec perl -e '$| = 1; if (my $child = fork) { waitpid($child, 0); exit } \
+         setpgrp(0, 0); print \"ready $$\\n\"; 1 while sysread(STDIN, my $buffer, 4096); \
+         print \"lifeline closed\\n\"'",
+    );
     assert!(
         door.line()
             .await
             .starts_with("Binding server at http://127.0.0.1:")
     );
-    assert_eq!(door.line().await, "ready");
+    let ready = door.line().await;
+    let _strays = strays(ready.strip_prefix("ready ").unwrap());
     door.signal(Signal::SIGKILL);
     assert_eq!(door.status().await.signal(), Some(9));
     assert_eq!(door.line().await, "lifeline closed");
+}
+
+#[tokio::test]
+async fn a_host_that_ignores_its_lifeline_dies_with_a_killed_front_door() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("host.sock");
+    let mut door = Door::serving(&socket, "sleep 600 & echo $$; while :; do sleep 600; done");
+    let printed = door.started(1).await;
+    let _strays = strays(&printed[0]);
+    door.signal(Signal::SIGKILL);
+    assert_eq!(door.status().await.signal(), Some(9));
+    // Every holder of the output pipe is gone: the host, its child and the reaper.
+    let end = tokio::time::timeout(Duration::from_secs(2), door.output.next_line()).await;
+    assert_eq!(
+        end.expect("the host outlived the front door by 2 s")
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_orderly_shutdown_leaves_no_reaper() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("host.sock");
+    let mut door = Door::serving(
+        &socket,
+        "sleep 600 & trap \"kill $!; exit 42\" TERM; echo $$; wait",
+    );
+    let printed = door.started(1).await;
+    let _strays = strays(&printed[0]);
+    let reapers = door.reapers();
+    assert_eq!(reapers.len(), 1, "{reapers:?}");
+    door.signal(Signal::SIGTERM);
+    assert_eq!(door.status().await.code(), Some(42));
+    assert_eq!(kill(reapers[0], None), Err(Errno::ESRCH));
+}
+
+#[tokio::test]
+async fn a_host_that_exits_on_its_own_leaves_no_reaper() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("host.sock");
+    let mut door = Door::serving(
+        &socket,
+        "sleep 600 & trap \"kill $!; exit 5\" TERM; echo $$; wait",
+    );
+    let printed = door.started(1).await;
+    let strays = strays(&printed[0]);
+    let reapers = door.reapers();
+    assert_eq!(reapers.len(), 1, "{reapers:?}");
+    kill(strays.0, Signal::SIGTERM).unwrap();
+    assert_eq!(door.status().await.code(), Some(5));
+    assert_eq!(kill(reapers[0], None), Err(Errno::ESRCH));
 }
 
 #[tokio::test]

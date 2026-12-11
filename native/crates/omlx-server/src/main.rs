@@ -35,14 +35,18 @@ struct Arguments {
     #[arg(long, value_name = "FILE")]
     tls_key: Option<PathBuf>,
     /// Unix socket of the engine host.
-    #[arg(long, value_name = "PATH")]
-    upstream_uds: PathBuf,
+    #[arg(long, value_name = "PATH", required_unless_present = "reap_host")]
+    upstream_uds: Option<PathBuf>,
     /// One of trace, debug, info, warning, error, critical.
     #[arg(long, default_value = "info")]
     log_level: String,
     /// Engine host command to start and supervise. Without it the socket must be served already.
     #[arg(last = true, value_name = "COMMAND")]
     host: Vec<OsString>,
+    /// Run as the reaper of the host with this pid; started by the front door itself.
+    #[arg(long = supervisor::REAP_HOST, hide = true, exclusive = true, value_name = "PID",
+          value_parser = clap::value_parser!(i32).range(2..))]
+    reap_host: Option<i32>,
 }
 
 fn level(name: &str) -> Level {
@@ -62,9 +66,21 @@ async fn host_exit(host: &mut Option<Host>) -> std::io::Result<ExitStatus> {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let arguments = Arguments::parse();
+    if let Some(host) = arguments.reap_host {
+        return Ok(supervisor::reap(host)?);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(arguments))
+}
+
+async fn run(arguments: Arguments) -> anyhow::Result<()> {
+    let socket = arguments
+        .upstream_uds
+        .context("give the --upstream-uds of the engine host")?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(level(&arguments.log_level))
@@ -104,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
         true => None,
         false => Some(Host::spawn(&arguments.host).context("cannot start the engine host")?),
     };
-    let upstream = Upstream::new(arguments.upstream_uds);
+    let upstream = Upstream::new(socket);
     let door = Arc::new(FrontDoor::new(upstream.clone(), BUILTIN));
 
     let mut accepting = Vec::new();
@@ -130,7 +146,11 @@ async fn main() -> anyhow::Result<()> {
                 }
                 continue;
             }
-            status = host_exit(&mut host) => supervisor::exit_like(status?),
+            status = host_exit(&mut host) => {
+                let status = status?;
+                drop(host.take());
+                supervisor::exit_like(status)
+            }
             _ = terminate.recv() => Signal::SIGTERM,
             _ = interrupt.recv() => Signal::SIGINT,
         };
