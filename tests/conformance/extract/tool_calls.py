@@ -21,11 +21,9 @@ import threading
 import types
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+import pytest
 
-import pytest  # noqa: E402
+ROOT = Path(__file__).resolve().parents[3]
 
 GOLDEN_ROOT = ROOT / "tests" / "conformance" / "goldens" / "unit"
 MAX_RECORD_BYTES = 16384
@@ -344,7 +342,9 @@ def _qwen_recovery(schema, value):
         {
             "text": f"<tool_call><function=f><parameter=v>{value}</parameter></function>",
             "tokenizer": None,
-            "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}],
+            "tools": [
+                {"type": "function", "function": {"name": "f", "parameters": schema}}
+            ],
             "finish_reason": "stop",
         },
     )
@@ -362,6 +362,7 @@ REF_WITH_SIBLING = {
     "definitions": {"s": {"type": "string"}},
     "properties": {"v": {"$ref": "#/definitions/s", "maxLength": 2}},
 }
+
 
 def _hermes(body, fn="_parse_hermes_tool_calls"):
     """A Hermes envelope holding ``body`` between two words of prose."""
@@ -383,7 +384,9 @@ EXTRA_CALLS = [
     _hermes("[write(a=[x for x in y]), get_weather(city='x')]", "parse_tool_calls"),
     _qwen_recovery(_string_param({"format": "email"}, DRAFT7), "not-an-email"),
     _qwen_recovery(
-        _string_param({"format": "date-time"}, "http://json-schema.org/draft-04/schema#"),
+        _string_param(
+            {"format": "date-time"}, "http://json-schema.org/draft-04/schema#"
+        ),
         "nope",
     ),
     _qwen_recovery(_string_param({"maxLength": 2}, DRAFT7), "abc"),

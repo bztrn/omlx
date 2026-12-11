@@ -15,9 +15,7 @@ import sys
 import types
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from tool_calls import (  # noqa: E402
+from tests.conformance.extract.tool_calls import (
     GOLDEN_ROOT,
     MAX_CHUNKED_CHARS,
     MIN_CHUNKINGS,
