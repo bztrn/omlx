@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HOST, HeaderValue};
@@ -18,16 +19,21 @@ use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
+use tracing::debug;
 
 use crate::headers::{self, PeerInfo};
 
 /// The body of every response the front door writes.
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
+/// How long one health probe may take, from connect to the response head.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// An engine host that speaks HTTP/1.1 on a Unix socket.
 #[derive(Clone, Debug)]
 pub struct Upstream {
     socket: Arc<Path>,
+    health_timeout: Duration,
 }
 
 /// Closes the upstream connection when the request it carries is dropped.
@@ -71,7 +77,14 @@ impl Upstream {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: Arc::from(socket.into()),
+            health_timeout: HEALTH_TIMEOUT,
         }
+    }
+
+    /// Bound each health probe by `limit` instead of [`HEALTH_TIMEOUT`].
+    pub fn with_health_timeout(mut self, limit: Duration) -> Self {
+        self.health_timeout = limit;
+        self
     }
 
     /// Forward one request and stream the answer back. Each request gets its own
@@ -112,20 +125,31 @@ impl Upstream {
         response.map(|body| Tied { body, connection }.boxed())
     }
 
-    /// Whether the engine host answers `GET /health`, with any status.
+    /// Whether the engine host answers `GET /health`, with any status, within the
+    /// health timeout. A listener that accepts and never answers counts as no answer.
     pub async fn answers_health(&self) -> bool {
-        let Ok((mut sender, _connection)) = self.connect::<Empty<Bytes>>().await else {
-            return false;
-        };
+        match tokio::time::timeout(self.health_timeout, self.probe_health()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                debug!(%error, "health probe failed");
+                false
+            }
+            Err(_) => {
+                debug!(limit = ?self.health_timeout, "health probe timed out");
+                false
+            }
+        }
+    }
+
+    async fn probe_health(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (mut sender, _connection) = self.connect::<Empty<Bytes>>().await?;
         let request = Request::builder()
             .method(Method::GET)
             .uri("/health")
             .header(HOST, "omlx-server")
-            .body(Empty::new());
-        match request {
-            Ok(request) => sender.send_request(request).await.is_ok(),
-            Err(_) => false,
-        }
+            .body(Empty::new())?;
+        sender.send_request(request).await?;
+        Ok(())
     }
 
     async fn connect<B>(

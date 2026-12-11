@@ -8,6 +8,7 @@ use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -16,6 +17,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{AppendHeaders, IntoResponse};
 use axum::routing::{any, get};
 use futures_util::stream;
+use omlx_server::proxy::Upstream;
 use omlx_server::routes::{BUILTIN, Owner, RouteGroup, RouteRule};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -294,4 +296,19 @@ async fn closing_the_client_before_the_answer_closes_the_host_connection() {
         .await
         .expect("the host never saw the disconnect")
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_health_probe_gives_up_on_a_silent_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("host.sock");
+    let silent = tokio::net::UnixListener::bind(&socket).unwrap();
+    let upstream = Upstream::new(&socket).with_health_timeout(Duration::from_millis(100));
+    let probe = tokio::spawn(async move { upstream.answers_health().await });
+    let (_held, _) = silent.accept().await.unwrap();
+    let answered = tokio::time::timeout(PATIENCE, probe)
+        .await
+        .expect("the probe waited on the silent socket")
+        .unwrap();
+    assert!(!answered);
 }

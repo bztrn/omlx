@@ -14,7 +14,7 @@ use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixListener};
 use tokio::process::{Child, ChildStdout, Command};
 
 use common::{PATIENCE, read_answer, serve_on};
@@ -278,6 +278,44 @@ async fn requests_wait_for_the_host_instead_of_failing() {
     let answer = read_answer(&mut early).await;
     assert_eq!((answer.status, answer.body.as_str()), (200, "up"));
 
+    door.signal(Signal::SIGTERM);
+    assert_eq!(door.status().await.code(), Some(0));
+}
+
+#[tokio::test]
+async fn a_probe_stuck_on_a_silent_socket_gives_way_to_a_fresh_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("host.sock");
+    let silent = UnixListener::bind(&socket).unwrap();
+    let mut door = Door::start(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--upstream-uds",
+        socket.to_str().unwrap(),
+    ]);
+    let address = door
+        .line()
+        .await
+        .strip_prefix("Binding server at http://")
+        .unwrap()
+        .to_owned();
+    let (_probe, _) = tokio::time::timeout(PATIENCE, silent.accept())
+        .await
+        .expect("the front door never probed")
+        .unwrap();
+
+    std::fs::remove_file(&socket).unwrap();
+    serve_on(
+        &socket,
+        Router::new().route("/health", get(|| async { "up" })),
+    );
+    let started = tokio::time::timeout(Duration::from_secs(5), door.output.next_line()).await;
+    assert_eq!(
+        started
+            .expect("the front door kept waiting on the silent socket")
+            .unwrap(),
+        Some(format!("Starting server at http://{address}"))
+    );
     door.signal(Signal::SIGTERM);
     assert_eq!(door.status().await.code(), Some(0));
 }
