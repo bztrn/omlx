@@ -4,7 +4,8 @@ mod common;
 use common::to_wire;
 use omlx_parse::py::PyErrKind;
 use omlx_parse::py::expr::{
-    MAX_BRACKET_DEPTH, MAX_UNPARSE_DEPTH, literal_eval, parse_eval, str_repr, unparse,
+    MAX_BRACKET_DEPTH, MAX_UNPARSE_DEPTH, ParseFailure, literal_eval, parse_eval,
+    parse_eval_classified, str_repr, unparse,
 };
 use serde_json::json;
 
@@ -98,4 +99,54 @@ fn hermes_depth_limits() {
         unparse(&parse_eval(&chain(332)).unwrap()).unwrap_err().kind,
         PyErrKind::RecursionError
     );
+}
+
+#[test]
+fn parse_eval_classified_tells_python_outside_the_subset_from_syntax_errors() {
+    let valid_python = [
+        "lambda: 1",
+        "f'x'",
+        "[x for x in y]",
+        "{k: v for k, v in z}",
+        "{x for x in z}",
+        "(x for x in y)",
+        "f(x for x in y)",
+        "f(x := 1)",
+        "y[x := 1]",
+        "[x := 1]",
+        "await x",
+        "(yield)",
+        "[x async for x in y]",
+        "x if c else lambda: 1",
+    ];
+    for text in valid_python {
+        let failure = parse_eval_classified(text).expect_err(text);
+        assert!(
+            matches!(&failure, ParseFailure::Unsupported(e) if e.kind == PyErrKind::SyntaxError),
+            "{text}: {failure:?}"
+        );
+        assert_eq!(
+            parse_eval(text).map_err(|e| e.kind),
+            Err(PyErrKind::SyntaxError)
+        );
+    }
+    let syntax_errors = [
+        "1 +",
+        "1 + lambda: 1",
+        "f(a=x := 1)",
+        "x := 1",
+        "f(a, x for x in y)",
+        "[*x for x in y]",
+        "not lambda: 1",
+        "yield",
+        "f(a=yield)",
+        "x if lambda: 1 else y",
+    ];
+    for text in syntax_errors {
+        let failure = parse_eval_classified(text).expect_err(text);
+        assert!(
+            matches!(&failure, ParseFailure::Invalid(e) if e.kind == PyErrKind::SyntaxError),
+            "{text}: {failure:?}"
+        );
+    }
 }

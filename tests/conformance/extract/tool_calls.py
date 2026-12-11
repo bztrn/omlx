@@ -373,7 +373,8 @@ def _hermes(body, fn="_parse_hermes_tool_calls"):
 
 
 # Inputs no corpus test feeds: how a recovered call is checked against its
-# schema, and Hermes keyword values outside the literal subset.
+# schema, Hermes keyword values outside the literal subset, and Hermes lists
+# with an element ast.parse rejects.
 EXTRA_CALLS = [
     _hermes("[write(a=lambda: 1), get_weather(city='\u30d1\u30ea')]"),
     _hermes("[write(a=f'ls {d}'), get_weather(city='x')]"),
@@ -382,6 +383,11 @@ EXTRA_CALLS = [
     _hermes("[f(a=(n := 3)), g(b=await x)]"),
     _hermes("[f(lambda: 1, b=2)]"),
     _hermes("[write(a=[x for x in y]), get_weather(city='x')]", "parse_tool_calls"),
+    _hermes("[f(a=1 +), g(b=2)]"),
+    _hermes("[f(x)\u00e9, g(a=1)]"),
+    _hermes("[f(a=lambda x, y: x + y), g(b=2)]"),
+    _hermes("[f(a=lambda: 1), g(b=1 +)]"),
+    _hermes("[f(a=f'{x}'), g(b=2), h(c=1,, d=2)]"),
     _qwen_recovery(_string_param({"format": "email"}, DRAFT7), "not-an-email"),
     _qwen_recovery(
         _string_param(

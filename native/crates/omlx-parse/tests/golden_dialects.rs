@@ -49,7 +49,7 @@ fn attribute_function_goldens() {
 
 #[test]
 fn hermes_goldens() {
-    check_records("tool_calls/_parse_hermes_tool_calls.jsonl", 8, |rec| {
+    check_records("tool_calls/_parse_hermes_tool_calls.jsonl", 13, |rec| {
         Ok(text_and_calls(&parse_hermes_tool_calls(arg_str(
             rec, "text",
         ))))
@@ -74,6 +74,136 @@ fn hermes_keeps_double_quoted_f_string_source_where_python_unparses_to_single_qu
             ("get_weather", "{\"city\": \"\u{30d1}\u{30ea}\"}"),
         ],
         "Python gives write {{\"a\": \"f'ls {{d}}'\"}}: ast.unparse normalizes the quotes"
+    );
+}
+
+fn hermes_calls(payload: &str) -> Option<Vec<(String, String)>> {
+    let text = format!("Hi <|tool_call_start|>{payload}<|tool_call_end|> bye");
+    let (cleaned, calls) = parse_hermes_tool_calls(&text);
+    match calls {
+        None => {
+            assert_eq!(cleaned, text);
+            None
+        }
+        Some(calls) => {
+            assert_eq!(cleaned, "Hi  bye");
+            Some(calls.into_iter().map(|c| (c.name, c.arguments)).collect())
+        }
+    }
+}
+
+fn calls(pairs: &[(&str, &str)]) -> Option<Vec<(String, String)>> {
+    Some(
+        pairs
+            .iter()
+            .map(|(n, a)| ((*n).to_owned(), (*a).to_owned()))
+            .collect(),
+    )
+}
+
+#[test]
+fn hermes_list_with_a_syntax_error_in_one_element_gives_no_call() {
+    for payload in [
+        "[f(a=1 +), g(b=2)]",
+        "[f(x)\u{e9}, g(a=1)]",
+        "[f(a=lambda: 1), g(b=1 +)]",
+        "[g(b=1 +), f(a=lambda: 1)]",
+        "[f(a=f'x'), g(b=1 +)]",
+        "[f(a=lambda: 1, 2), g(b=2)]",
+        "[f(a=lambda: 1,, b=1), g(b=2)]",
+        "[f(a=lambda: 1, lambda=2), g(b=2)]",
+        "[f(**b, *a, c=lambda: 1), g(b=2)]",
+        "[f(a=1 + lambda: 1), g(b=2)]",
+        "[f(a=x := 1), g(b=2)]",
+        "[f(a=lambda: 1), g(b=2)] x",
+        "[f(a=lambda: 1),, g()]",
+        "[f(***x, b=lambda: 1)]",
+        "[f(None=lambda: 1)]",
+    ] {
+        assert_eq!(hermes_calls(payload), None, "{payload}");
+    }
+}
+
+#[test]
+fn hermes_list_with_unsupported_values_keeps_every_call_python_keeps() {
+    let cases = [
+        (
+            "[f(a=lambda: 1), g(b=2)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#), ("g", r#"{"b": 2}"#)]),
+        ),
+        (
+            "[f(a=x if c else lambda: 1), g(b=2)]",
+            calls(&[
+                ("f", r#"{"a": "x if c else lambda: 1"}"#),
+                ("g", r#"{"b": 2}"#),
+            ]),
+        ),
+        (
+            "[f(*a, **b, c=lambda: 1), g(b=2)]",
+            calls(&[("f", r#"{"c": "lambda: 1"}"#), ("g", r#"{"b": 2}"#)]),
+        ),
+        ("[lambda: 1, g(b=2)]", calls(&[("g", r#"{"b": 2}"#)])),
+        (
+            "[f(x)(a=lambda: 1), g(b=2)]",
+            calls(&[("g", r#"{"b": 2}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1) + 1, g(b=2)]",
+            calls(&[("g", r#"{"b": 2}"#)]),
+        ),
+        (
+            "[f(x := 1), g(b=2)]",
+            calls(&[("f", "{}"), ("g", r#"{"b": 2}"#)]),
+        ),
+        ("f(a=await x)", calls(&[("f", r#"{"a": "await x"}"#)])),
+        (
+            "f(a=[x async for x in y])",
+            calls(&[("f", r#"{"a": "[x async for x in y]"}"#)]),
+        ),
+        (
+            "f(a={k: v for k, v in z})",
+            calls(&[("f", r#"{"a": "{k: v for k, v in z}"}"#)]),
+        ),
+        (
+            "[x := 1, f(a=lambda: 1)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
+        ),
+        (
+            "[*x, f(a=lambda: 1)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1), ]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
+        ),
+        (
+            "[f(* x, b=lambda: 1)]",
+            calls(&[("f", r#"{"b": "lambda: 1"}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1, b={'k': 'v:=1'})]",
+            calls(&[("f", r#"{"a": "lambda: 1", "b": {"k": "v:=1"}}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1) # \u{e9}\n, g(b=2)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#), ("g", r#"{"b": 2}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1, b=1 if x else 2)]",
+            calls(&[("f", r#"{"a": "lambda: 1", "b": "1 if x else 2"}"#)]),
+        ),
+    ];
+    for (payload, expected) in cases {
+        assert_eq!(hermes_calls(payload), expected, "{payload}");
+    }
+}
+
+#[test]
+fn hermes_keeps_an_unsupported_value_that_itself_holds_a_syntax_error() {
+    assert_eq!(
+        hermes_calls("[f(a=lambda: 1 +), g(b=2)]"),
+        calls(&[("f", r#"{"a": "lambda: 1 +"}"#), ("g", r#"{"b": 2}"#)]),
+        "Python keeps no call: ast.parse rejects the whole list"
     );
 }
 

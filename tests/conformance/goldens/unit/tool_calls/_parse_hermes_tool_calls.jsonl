@@ -6,3 +6,8 @@
 {"args": {"text": "Hi <|tool_call_start|>write(a=(yield))<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi  bye", [{"$call": ["write", "{\"a\": \"(yield)\"}"]}]]}}
 {"args": {"text": "Hi <|tool_call_start|>[f(a=(n := 3)), g(b=await x)]<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi  bye", [{"$call": ["f", "{\"a\": \"(n := 3)\"}"]}, {"$call": ["g", "{\"b\": \"await x\"}"]}]]}}
 {"args": {"text": "Hi <|tool_call_start|>[f(lambda: 1, b=2)]<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi  bye", [{"$call": ["f", "{\"b\": 2}"]}]]}}
+{"args": {"text": "Hi <|tool_call_start|>[f(a=1 +), g(b=2)]<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi <|tool_call_start|>[f(a=1 +), g(b=2)]<|tool_call_end|> bye", null]}}
+{"args": {"text": "Hi <|tool_call_start|>[f(x)é, g(a=1)]<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi <|tool_call_start|>[f(x)é, g(a=1)]<|tool_call_end|> bye", null]}}
+{"args": {"text": "Hi <|tool_call_start|>[f(a=lambda x, y: x + y), g(b=2)]<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi  bye", [{"$call": ["f", "{\"a\": \"lambda x, y: x + y\"}"]}, {"$call": ["g", "{\"b\": 2}"]}]]}}
+{"args": {"text": "Hi <|tool_call_start|>[f(a=lambda: 1), g(b=1 +)]<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi <|tool_call_start|>[f(a=lambda: 1), g(b=1 +)]<|tool_call_end|> bye", null]}}
+{"args": {"text": "Hi <|tool_call_start|>[f(a=f'{x}'), g(b=2), h(c=1,, d=2)]<|tool_call_end|> bye"}, "native": [], "k2": [], "out": {"$tuple": ["Hi <|tool_call_start|>[f(a=f'{x}'), g(b=2), h(c=1,, d=2)]<|tool_call_end|> bye", null]}}

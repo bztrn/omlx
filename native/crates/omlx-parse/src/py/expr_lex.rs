@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Tokenizer for the Python expression subset (Python 3.12 rules).
 
+use super::expr::ParseFailure;
 use super::value::PyInt;
 use super::{PyErr, PyErrKind};
 
@@ -46,13 +47,16 @@ struct Lexer {
     toks: Vec<Tok>,
     brackets: Vec<char>,
     max_depth: usize,
+    f_string: bool,
 }
 
 /// Splits `text` into tokens, ending with `Newline` and `End`, and reports the
 /// deepest bracket nesting.
-pub(crate) fn tokenize(text: &str) -> Result<(Vec<Tok>, usize), PyErr> {
+pub(crate) fn tokenize(text: &str) -> Result<(Vec<Tok>, usize), ParseFailure> {
     if text.contains('\0') {
-        return Err(syntax("source code string cannot contain null bytes"));
+        return Err(ParseFailure::Invalid(syntax(
+            "source code string cannot contain null bytes",
+        )));
     }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lx = Lexer {
@@ -61,9 +65,13 @@ pub(crate) fn tokenize(text: &str) -> Result<(Vec<Tok>, usize), PyErr> {
         toks: Vec::new(),
         brackets: Vec::new(),
         max_depth: 0,
+        f_string: false,
     };
-    lx.run()?;
-    Ok((lx.toks, lx.max_depth))
+    match lx.run() {
+        Ok(()) => Ok((lx.toks, lx.max_depth)),
+        Err(e) if lx.f_string => Err(ParseFailure::Unsupported(e)),
+        Err(e) => Err(ParseFailure::Invalid(e)),
+    }
 }
 
 impl Lexer {
@@ -205,7 +213,10 @@ impl Lexer {
             let lower = word.to_ascii_lowercase();
             match lower.as_str() {
                 "r" | "u" | "b" | "br" | "rb" => return self.string(&word),
-                "f" | "fr" | "rf" => return Err(syntax("f-strings are not supported")),
+                "f" | "fr" | "rf" => {
+                    self.f_string = true;
+                    return Err(syntax("f-strings are not supported"));
+                }
                 _ => {}
             }
         }
