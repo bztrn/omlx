@@ -2,7 +2,7 @@
 set(OMLX_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/conformance/goldens/unit/engine"
     CACHE PATH "Directory that holds the engine goldens")
 
-foreach(name test_json)
+foreach(name test_json test_kv_cache)
   add_executable(${name} ${name}.cpp)
   target_link_libraries(${name} PRIVATE omlx_engine)
   target_include_directories(${name} PRIVATE ../src)
