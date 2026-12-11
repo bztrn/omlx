@@ -9,7 +9,6 @@ and is torn down by pid. Readiness is polled on ``/health``.
 import contextlib
 import json
 import os
-import select
 import signal
 import socket
 import subprocess
@@ -28,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 API_KEY = "sk-omlx-live-0123456789"
 READY_SECONDS = 180.0
 STOP_SECONDS = 60.0
+POLL_SECONDS = 0.05
 
 
 def free_port() -> int:
@@ -54,39 +54,86 @@ def refuse_shadowing(front_door: Path) -> None:
     shadow = shadowing_binary(front_door, Path(sys.executable))
     if shadow is not None:
         pytest.fail(
-            f"{shadow} would be used instead of {front_door}; "
-            "remove it or run `make native` again",
+            f"{shadow} would be used instead of {front_door}. Remove it before "
+            f"running the live gates (rm {shadow}); running `make native` again "
+            "cannot help, because it installs a copy of a release build. Run "
+            "`make native` afterwards if you want the installed front door back.",
             pytrace=False,
         )
 
 
-def wait_gone(pid: int, seconds: float) -> bool:
-    """Wait until process ``pid`` has ended; False when it outlives ``seconds``."""
-    try:
-        descriptor = os.pidfd_open(pid)
-    except ProcessLookupError:
-        return True
-    try:
-        poller = select.poll()
-        poller.register(descriptor, select.POLLIN)
-        return bool(poller.poll(seconds * 1000))
-    finally:
-        os.close(descriptor)
+@dataclass(frozen=True)
+class Process:
+    """One row of ``ps``: a process, its parent, state and start time."""
+
+    pid: int
+    ppid: int
+    state: str
+    started: str
+
+    @property
+    def zombie(self) -> bool:
+        return self.state.startswith("Z")
+
+
+def processes() -> dict[int, Process]:
+    """Every process on the machine by pid, from one ``ps`` call.
+
+    The ``ps -A -o`` form and the ``lstart`` column exist on macOS and Linux.
+    """
+    listing = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid=,stat=,lstart="],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "LC_ALL": "C"},
+    ).stdout
+    table = {}
+    for line in listing.splitlines():
+        pid, ppid, state, started = line.split(maxsplit=3)
+        table[int(pid)] = Process(int(pid), int(ppid), state, started)
+    return table
+
+
+def running(pid: int, started: str | None = None) -> Process | None:
+    """Process ``pid`` unless it has ended, is a zombie or is not the one started then.
+
+    ``started`` is the ``lstart`` of the process the caller recorded; a
+    different start time means the pid now belongs to another process.
+    """
+    found = processes().get(pid)
+    if found is None or found.zombie:
+        return None
+    if started is not None and found.started != started:
+        return None
+    return found
+
+
+def wait_gone(pid: int, seconds: float, started: str | None = None) -> bool:
+    """Wait until process ``pid`` has ended; False when it outlives ``seconds``.
+
+    The process need not be a child of this one, so no event announces its
+    end on every platform; ``ps`` is polled until the deadline.
+    """
+    deadline = time.monotonic() + seconds
+    while running(pid, started) is not None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_SECONDS)
+    return True
 
 
 def child_pids(pid: int) -> set[int]:
-    """The children of process ``pid``, from ``/proc``; empty once it has ended."""
-    children = set()
-    for task in Path(f"/proc/{pid}/task").glob("*"):
-        with contextlib.suppress(OSError):
-            children.update(int(c) for c in (task / "children").read_text().split())
-    return children
+    """The children of process ``pid``; empty once it has ended."""
+    return {child.pid for child in processes().values() if child.ppid == pid}
 
 
 def parent_pid(pid: int) -> int:
-    """The parent of process ``pid``, from ``/proc``."""
-    stat = Path(f"/proc/{pid}/stat").read_text()
-    return int(stat.rsplit(")", 1)[1].split()[1])
+    """The parent of process ``pid``."""
+    found = processes().get(pid)
+    if found is None:
+        raise ProcessLookupError(pid)
+    return found.ppid
 
 
 @dataclass
@@ -169,8 +216,13 @@ class LiveServer:
 
         A process that outlives ``STOP_SECONDS`` is SIGKILLed and its pid is
         recorded in ``killed``; a graceful shutdown leaves ``killed`` empty.
+        A child is SIGKILLed only while ``ps`` still shows the start time
+        recorded before the SIGTERM, so a process that reused its pid is
+        never signalled.
         """
-        workers = child_pids(self.pid) | ({self.worker_pid} - {0, self.pid})
+        table = processes()
+        pids = child_pids(self.pid) | ({self.worker_pid} - {0, self.pid})
+        workers = {pid: table[pid].started for pid in pids if pid in table}
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
             try:
@@ -179,8 +231,8 @@ class LiveServer:
                 self.killed.append(self.pid)
                 self.process.kill()
                 self.process.wait()
-        for pid in workers:
-            if not wait_gone(pid, STOP_SECONDS):
+        for pid, started in workers.items():
+            if not wait_gone(pid, STOP_SECONDS, started):
                 self.killed.append(pid)
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
@@ -281,10 +333,13 @@ __all__ = [
     "API_KEY",
     "MODEL_ID",
     "LiveServer",
+    "Process",
     "child_pids",
     "free_port",
     "live_pair",
     "parent_pid",
+    "processes",
+    "running",
     "shadowing_binary",
     "start_server",
     "wait_gone",

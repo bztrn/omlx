@@ -2134,11 +2134,16 @@ _SAMPLING_KEYS = (
 
 
 def ewp_sampling(model_id: str, explicit: dict) -> dict:
-    """Complete the sampling of an EWP generation the way the public routes do.
+    """Complete the sampling values of an EWP generation from the settings.
 
-    ``explicit`` holds the sampling fields the generation set. The values the
-    request left out come from the model and global settings through
-    ``get_sampling_params``; ``stop`` and ``seed`` pass through when set.
+    ``explicit`` holds the sampling fields the generation set. The host fills
+    in what ``get_sampling_params`` returns for the model: temperature, top_p,
+    top_k, the repetition, presence and frequency penalties, min_p,
+    max_tokens and the xtc values; ``stop`` and ``seed`` pass through when
+    set. EWP v1 does not apply the other per-model steps of the public
+    routes: the thinking budget, the chat template arguments from the model
+    settings, the preserve-thinking default and ``stop_skips_reasoning``. A
+    caller of EWP sends those itself or does without them.
     """
     values = get_sampling_params(
         explicit.get("temperature"),

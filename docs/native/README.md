@@ -26,6 +26,12 @@ The Python server keeps answering every public route. With the native front door
 `omlx serve --worker --uds <base>/run/pyhost-<port>.sock --supervisor-pid <pid>`, and accepts clients once the
 worker answers `/health`. If either process ends, the other follows.
 
+Not there yet: the EWP host fills in only the sampling values of `get_sampling_params` (temperature, top_p, top_k,
+the repetition, presence and frequency penalties, min_p, max_tokens and the xtc values) and passes `stop` and
+`seed` through. It does not apply the per-model thinking budget, the chat template arguments from the model
+settings, the preserve-thinking default or `stop_skips_reasoning`, which the public routes apply; a caller of EWP
+sends these itself or does without them. Only `omlx-conform` speaks EWP today.
+
 ## Build
 
 ```bash
@@ -58,7 +64,17 @@ would be too long, `omlx serve` prints a warning and runs the Python server as b
 Run everything from the repository root in the Python environment that has `mlx` and the project's dependencies;
 `make conformance` runs the Rust tests of the default crates and the Python conformance tests in one go. The tests
 that start native binaries build them with `cargo build --locked` and skip only when `cargo` is missing; the
-official-client check needs `node` and `npm` and the npm registry.
+official-client check needs `node` 22.18 or newer (23.6 or newer on the 23 line, for its built-in TypeScript
+support), `npm` and the npm registry, and skips with the reason when `node` is older.
+
+The live gates (E2 live, E3, E7, the live-process checks and the official-client check) refuse to run while an
+`omlx-server` installed by `make native` sits next to the Python interpreter, because `omlx serve` would run that
+copy instead of the binary the tests just built; running `make native` again cannot help. Remove it first, and run
+`make native` again afterwards if you want it installed:
+
+```bash
+rm "$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).parent / "omlx-server")')"
+```
 
 | Gate | What it shows | Command |
 |---|---|---|
@@ -78,7 +94,7 @@ The integration checks of the whole first deliverable:
 |---|---|
 | EWP mounted only in worker mode | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_worker_app.py tests/conformance/test_integration_live.py` |
 | Every OpenAPI operation has an owner in the route table | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_routes.py tests/test_front_door_routes.py` |
-| The official `openai` and `@anthropic-ai/sdk` clients get the same answers through the front door | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_sdk.py` |
+| The official `openai` and `@anthropic-ai/sdk` clients get the same answers through the front door (needs `node` 22.18 or newer, 23.6 on the 23 line; skipped with the reason on an older `node`) | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_sdk.py` |
 
 ## Goldens
 
@@ -98,7 +114,7 @@ repository root:
 | `unit/engine` (tiny random weights and mlx-lm outputs) | `python tests/conformance/extract/engine_oracle.py --out tests/conformance/goldens/unit/engine` | `tests/conformance/test_extract_engine_oracle.py` |
 | `http/*.jsonl` | `python -m pytest -p no:cacheprovider -n 0 -q -p tests.conformance.recorder --omlx-http-record=tests/conformance/goldens/http tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py` | the E2 replay above |
 | `http/openapi.json` | `python -m tests.conformance.recorder > tests/conformance/goldens/http/openapi.json` | `tests/conformance/test_recorder.py` |
-| Route table `native/crates/omlx-server/src/route_table.rs` | `PYTHONPATH=apps/omlx-web python -m tests.test_front_door_routes` | `tests/test_front_door_routes.py` |
+| Route table `native/crates/omlx-server/src/route_table.rs` | `python -m tests.test_front_door_routes` | `tests/test_front_door_routes.py` |
 
 The engine goldens include two tiny `model.safetensors` files; `.gitignore` excludes `*.safetensors` and lets these
 two through. The live exchanges of E2 and the client checks are recorded at run time and never committed, because

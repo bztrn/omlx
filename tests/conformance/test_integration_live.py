@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The live-process helper: a real omlx serve, direct and behind the front door."""
 
+import os
 import signal
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -14,6 +17,8 @@ from tests.conformance.live import (
     child_pids,
     live_pair,
     parent_pid,
+    processes,
+    running,
     shadowing_binary,
     start_server,
     wait_gone,
@@ -156,3 +161,100 @@ def test_an_installed_binary_that_differs_is_refused(tmp_path):
     (interpreter.parent / "omlx-server").unlink()
     (interpreter.parent / "omlx-server").write_text("stale")
     assert shadowing_binary(built, interpreter) == interpreter.parent / "omlx-server"
+
+
+def test_ps_sees_this_process_and_its_child():
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
+    )
+    try:
+        assert child.pid in child_pids(os.getpid())
+        assert parent_pid(child.pid) == os.getpid()
+        found = running(child.pid)
+        assert (found.pid, found.ppid) == (child.pid, os.getpid())
+        assert found.started == processes()[child.pid].started
+    finally:
+        child.communicate()
+    with pytest.raises(ProcessLookupError):
+        parent_pid(child.pid)
+
+
+def test_a_zombie_counts_as_gone():
+    child = subprocess.Popen([sys.executable, "-c", ""])
+    try:
+        assert wait_gone(child.pid, 60)
+        assert processes()[child.pid].zombie
+    finally:
+        assert child.wait() == 0
+
+
+def test_a_pid_with_another_start_time_is_not_the_process_recorded():
+    started = processes()[os.getpid()].started
+    assert running(os.getpid(), started) is not None
+    assert running(os.getpid(), "Thu Jan  1 00:00:00 1970") is None
+    assert wait_gone(os.getpid(), 0, "Thu Jan  1 00:00:00 1970")
+    assert not wait_gone(os.getpid(), 0)
+
+
+def ended_server(tmp_path) -> live.LiveServer:
+    process = subprocess.Popen([sys.executable, "-c", ""])
+    process.wait()
+    return live.LiveServer(process, tmp_path, 0, True, tmp_path / "serve.log")
+
+
+def test_stop_kills_a_worker_that_outlives_the_wait(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "STOP_SECONDS", 0.0)
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    server = ended_server(tmp_path)
+    server.worker_pid = worker.pid
+    try:
+        assert server.stop() == 0
+    finally:
+        worker.kill()
+    assert server.killed == [worker.pid]
+    assert worker.wait() == -signal.SIGKILL
+
+
+def test_stop_never_signals_a_process_that_reused_the_worker_pid(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "STOP_SECONDS", 0.0)
+    stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    server = ended_server(tmp_path)
+    server.worker_pid = stranger.pid
+    real_processes = live.processes
+    calls = []
+
+    def recorded_before_reuse():
+        table = real_processes()
+        if not calls:
+            table[stranger.pid] = live.Process(
+                stranger.pid, 1, "S", "Thu Jan  1 00:00:00 1970"
+            )
+        calls.append(table)
+        return table
+
+    monkeypatch.setattr(live, "processes", recorded_before_reuse)
+    try:
+        assert server.stop() == 0
+        assert server.killed == []
+        assert stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
+def test_the_refusal_names_the_installed_file_and_a_remedy_that_works(
+    tmp_path, monkeypatch
+):
+    installed = tmp_path / "bin" / "omlx-server"
+    built = tmp_path / "target" / "omlx-server"
+    monkeypatch.setattr(
+        live, "shadowing_binary", lambda front_door, interpreter: installed
+    )
+    with pytest.raises(pytest.fail.Exception) as refused:
+        live.refuse_shadowing(built)
+    assert str(refused.value) == (
+        f"{installed} would be used instead of {built}. Remove it before running "
+        f"the live gates (rm {installed}); running `make native` again cannot "
+        "help, because it installs a copy of a release build. Run `make native` "
+        "afterwards if you want the installed front door back."
+    )
