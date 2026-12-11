@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -15,9 +16,7 @@ import mlx.core as mx
 import pytest
 from fastapi import FastAPI
 
-import omlx.server as server
 from omlx.engine.base import GenerationOutput
-from omlx.engine_pool import EnginePool
 from omlx.exceptions import (
     ModelLoadingError,
     ModelNotFoundError,
@@ -27,7 +26,8 @@ from omlx.exceptions import (
 from omlx.worker.ewp_host import create_ewp_router
 from tests.conformance.native_bin import native_binary
 from tests.conformance.recorder import serve_on_uds
-from tests.conformance.tiny_model import MODEL_ID, build_tiny_model
+from tests.conformance.tiny_host import READY as TINY_HOST_READY
+from tests.conformance.tiny_model import MODEL_ID
 from tests.integration.test_server_endpoints import (
     MockEmbeddingEngineImpl,
     MockRerankerEngineImpl,
@@ -787,32 +787,36 @@ def test_config_apply_is_reserved_and_routes_stay_out_of_openapi(host_for):
 
 
 @pytest.fixture
-def tiny_host(socket_dir, monkeypatch):
-    """The real pool with the tiny model, serving EWP and the public API on one socket."""
-    build_tiny_model(socket_dir / "models")
-    pool = EnginePool()
-    pool.discover_models([str(socket_dir / "models")])
-    monkeypatch.setattr(server._server_state, "engine_pool", pool)
-    monkeypatch.setattr(server._server_state, "default_model", MODEL_ID)
-    app = FastAPI()
-    app.include_router(create_ewp_router(lambda: pool))
+def tiny_host(socket_dir):
+    """The real pool with the tiny model, serving EWP and the public API on one socket.
 
-    @app.post("/_test/shutdown")
-    async def shutdown() -> None:
-        await pool.shutdown()
-
-    app.mount("/", server.app)
+    The pool runs in a child process: loading a real engine installs
+    process-wide patches that would change later tests of this process.
+    """
     socket = socket_dir / "tiny.sock"
-    with (
-        serve_on_uds(app, socket),
-        httpx.Client(
+    process = subprocess.Popen(
+        [sys.executable, "-m", "tests.conformance.tiny_host", socket_dir, socket],
+        cwd=Path(__file__).resolve().parent.parent,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout.readline() == f"{TINY_HOST_READY}\n"
+        with httpx.Client(
             transport=httpx.HTTPTransport(uds=str(socket)),
             base_url="http://testserver",
             timeout=60,
-        ) as client,
-    ):
-        yield Host(pool, client, socket)
-        assert client.post("/_test/shutdown").status_code == 200
+        ) as client:
+            yield Host(None, client, socket)
+            assert client.post("/_test/shutdown").status_code == 200
+        process.stdin.close()
+        assert process.wait(timeout=60) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        process.stdout.close()
 
 
 def test_ewp_text_equals_the_public_chat_stream(tiny_host):
