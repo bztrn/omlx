@@ -253,6 +253,14 @@ impl Settings {
         }
 
         let memory = &self.memory;
+        if !["aggressive", "balanced", "custom", "safe"]
+            .contains(&memory.memory_guard_tier.as_str())
+        {
+            errors.push(format!(
+                "Invalid memory_guard_tier: {} (must be one of ['aggressive', 'balanced', 'custom', 'safe'])",
+                memory.memory_guard_tier
+            ));
+        }
         if memory.memory_guard_tier == "custom" && memory.memory_guard_custom_ceiling_gb <= 0.0 {
             errors.push(
                 "memory_guard_custom_ceiling_gb must be > 0 when memory_guard_tier is 'custom'"

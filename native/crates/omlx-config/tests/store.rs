@@ -2,7 +2,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use omlx_config::Settings;
-use omlx_config::pyjson::Value;
+use omlx_config::pyjson::{Map, Value};
 use omlx_config::store::{self, quarantine_name};
 
 #[test]
@@ -41,17 +41,21 @@ fn save_writes_mode_0600_and_leaves_no_temp_file() {
 }
 
 #[test]
-fn failed_write_removes_temp_file_and_keeps_old_document() {
+fn failed_rename_removes_written_temp_file() {
     let tmp = tempfile::tempdir().unwrap();
     let target = tmp.path().join("settings.json");
+    // A non-empty directory at the target: the temp file is created, written and
+    // fsynced successfully, then the final rename onto the directory fails.
     std::fs::create_dir(&target).unwrap();
     std::fs::write(target.join("keep"), "x").unwrap();
-    assert!(store::save_setting(tmp.path(), "ui", "language", Value::Str("de".into())).is_err());
+    let document = Value::Dict(Map::new());
+    assert!(store::write_document(tmp.path(), &document).is_err());
     let names: Vec<String> = std::fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(names, ["settings.json"]);
+    assert_eq!(std::fs::read_to_string(target.join("keep")).unwrap(), "x");
 }
 
 #[test]
