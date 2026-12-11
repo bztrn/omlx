@@ -287,7 +287,7 @@ pub struct Sequence {
 
 impl Sequence {
     /// Runs `tokens` through the model, appends them to the cache and returns
-    /// the number of tokens the cache holds.
+    /// the number of tokens the cache holds. On failure the cache is unchanged.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, Error> {
         let mut result = sys::omlx_prefill_result {
             struct_size: struct_size::<sys::omlx_prefill_result>(),

@@ -20,6 +20,12 @@ struct SeqState {
   uint32_t generated = 0;
 };
 
+/**
+ * Runs tokens of shape [1, n] through the model and appends them to cache.
+ * If it throws, cache is left as it was.
+ */
+void prefill(const LlamaModel& model, std::vector<KVCache>& cache, const mx::array& tokens);
+
 struct StepEvent {
   uint64_t uid;
   uint32_t token;

@@ -38,6 +38,18 @@ void append_state(const std::vector<KVCache>& caches, std::vector<mx::array>& ou
 
 }  // namespace
 
+void prefill(const LlamaModel& model, std::vector<KVCache>& cache, const mx::array& tokens) {
+  std::vector<KVCache> next = cache;
+  if (next.empty()) next.resize(static_cast<size_t>(model.config().num_hidden_layers));
+  std::vector<LayerCache*> layers;
+  for (KVCache& c : next) layers.push_back(&c);
+  model.forward(tokens, layers);
+  std::vector<mx::array> state;
+  append_state(next, state);
+  mx::eval(state);
+  cache = std::move(next);
+}
+
 mx::array DecodeBatch::sample(const std::vector<Row>& rows, const mx::array& logprobs,
                               std::vector<std::optional<mx::array>>& keys) const {
   keys.assign(rows.size(), std::nullopt);

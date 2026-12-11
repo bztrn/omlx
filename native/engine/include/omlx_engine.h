@@ -149,7 +149,10 @@ omlx_status omlx_seq_new(omlx_engine* engine, const omlx_seq_params* params, oml
 /* Fails with OMLX_E_INVALID while the sequence is in the decode batch. */
 omlx_status omlx_seq_free(omlx_seq* seq);
 
-/* Runs tokens through the model and appends them to the sequence cache. */
+/*
+ * Runs tokens through the model and appends them to the sequence cache.
+ * A failed call leaves the cache and its token count as they were.
+ */
 omlx_status omlx_prefill(omlx_seq* seq, const uint32_t* tokens, size_t n_tokens,
                          omlx_prefill_result* out);
 

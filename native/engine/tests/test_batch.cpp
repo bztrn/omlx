@@ -140,9 +140,33 @@ static void failed_step_leaves_batch_and_sequences_unchanged() {
   CHECK(a.cache.size() == 2 && a.cache[0].offset == 4 && a.cache[1].offset == 4);
 }
 
+static void failed_prefill_leaves_the_cache_unchanged() {
+  LlamaModel model = LlamaModel::load(golden_path("model"));
+  std::vector<KVCache> cache = malformed_cache(model);
+  std::optional<mx::array> keys_before = cache[0].keys;
+  uint32_t prompt[2] = {4, 6};
+  bool threw = false;
+  try {
+    omlx::prefill(model, cache, mx::array(prompt, {1, 2}, mx::uint32));
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(cache.size() == 2);
+  CHECK(cache[0].offset == 3 && cache[1].offset == 3);
+  CHECK(cache[0].keys->shape() == mx::Shape({1, 2, 3, 8}));
+  CHECK(same_array(cache[0].keys, keys_before));
+
+  std::vector<KVCache> fresh;
+  omlx::prefill(model, fresh, mx::array(prompt, {1, 2}, mx::uint32));
+  CHECK(fresh.size() == 2);
+  CHECK(fresh[0].offset == 2 && fresh[1].offset == 2);
+}
+
 int main() {
   failed_insert_leaves_batch_and_sequence_unchanged();
   failed_step_leaves_batch_and_sequences_unchanged();
+  failed_prefill_leaves_the_cache_unchanged();
   std::puts("test_batch ok");
   return 0;
 }

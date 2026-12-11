@@ -78,12 +78,6 @@ uint32_t cache_tokens(const omlx_seq* seq) {
   return seq->state.cache.empty() ? 0u : static_cast<uint32_t>(seq->state.cache.front().offset);
 }
 
-std::vector<omlx::LayerCache*> layer_pointers(std::vector<omlx::KVCache>& caches) {
-  std::vector<omlx::LayerCache*> out;
-  for (omlx::KVCache& c : caches) out.push_back(&c);
-  return out;
-}
-
 void ensure_cache(omlx_seq* seq) {
   if (seq->state.cache.empty()) {
     seq->state.cache.resize(static_cast<size_t>(seq->engine->model.config().num_hidden_layers));
@@ -189,15 +183,8 @@ omlx_status omlx_prefill(omlx_seq* seq, const uint32_t* tokens, size_t n_tokens,
     if (n_tokens > static_cast<size_t>(INT32_MAX) - cache_tokens(seq)) {
       throw Error(OMLX_E_OVERFLOW, "sequence is too long");
     }
-    ensure_cache(seq);
     auto input = mx::array(tokens, {1, static_cast<int>(n_tokens)}, mx::uint32);
-    auto logits = seq->engine->model.forward(input, layer_pointers(seq->state.cache));
-    std::vector<mx::array> state;
-    for (const omlx::KVCache& c : seq->state.cache) {
-      state.push_back(*c.keys);
-      state.push_back(*c.values);
-    }
-    mx::eval(state);
+    omlx::prefill(seq->engine->model, seq->state.cache, input);
     out->cache_tokens = cache_tokens(seq);
   });
 }
