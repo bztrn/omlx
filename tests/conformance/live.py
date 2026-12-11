@@ -49,6 +49,17 @@ def shadowing_binary(built: Path, interpreter: Path) -> Path | None:
     return None
 
 
+def refuse_shadowing(front_door: Path) -> None:
+    """Fail the test when an installed ``omlx-server`` would shadow ``front_door``."""
+    shadow = shadowing_binary(front_door, Path(sys.executable))
+    if shadow is not None:
+        pytest.fail(
+            f"{shadow} would be used instead of {front_door}; "
+            "remove it or run `make native` again",
+            pytrace=False,
+        )
+
+
 def wait_gone(pid: int, seconds: float) -> bool:
     """Wait until process ``pid`` has ended; False when it outlives ``seconds``."""
     try:
@@ -88,6 +99,7 @@ class LiveServer:
     front_door: bool
     log: Path
     worker_pid: int = field(init=False, default=0)
+    killed: list[int] = field(init=False, default_factory=list)
 
     @property
     def pid(self) -> int:
@@ -102,10 +114,17 @@ class LiveServer:
         return self.base / "run" / f"pyhost-{self.port}.sock"
 
     def client(self, **options) -> httpx.Client:
-        """An HTTP client for the public port that sends the API key."""
+        """An HTTP client for the public port that sends the API key.
+
+        Caller ``headers`` are merged over the authorization header.
+        """
+        headers = {
+            "authorization": f"Bearer {API_KEY}",
+            **options.pop("headers", {}),
+        }
         return httpx.Client(
             base_url=self.base_url,
-            headers={"authorization": f"Bearer {API_KEY}"},
+            headers=headers,
             timeout=options.pop("timeout", 60),
             **options,
         )
@@ -136,7 +155,11 @@ class LiveServer:
                 )
             else:
                 self.stop()
-                pytest.fail(f"omlx serve was not ready in {READY_SECONDS} s")
+                pytest.fail(
+                    f"omlx serve was not ready in {READY_SECONDS} s:\n"
+                    + self.log.read_text(errors="replace"),
+                    pytrace=False,
+                )
         if self.front_door:
             with self.engine_client() as engine:
                 self.worker_pid = engine.get("/_engine/v1/hello").json()["pid"]
@@ -144,17 +167,23 @@ class LiveServer:
             self.worker_pid = self.pid
 
     def stop(self) -> int:
-        """SIGTERM the server, wait for it and its children; return the exit status."""
+        """SIGTERM the server, wait for it and its children; return the exit status.
+
+        A process that outlives ``STOP_SECONDS`` is SIGKILLed and its pid is
+        recorded in ``killed``; a graceful shutdown leaves ``killed`` empty.
+        """
         workers = child_pids(self.pid) | ({self.worker_pid} - {0, self.pid})
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
             try:
                 self.process.wait(timeout=STOP_SECONDS)
             except subprocess.TimeoutExpired:
+                self.killed.append(self.pid)
                 self.process.kill()
                 self.process.wait()
         for pid in workers:
             if not wait_gone(pid, STOP_SECONDS):
+                self.killed.append(pid)
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
         return self.process.returncode
@@ -184,13 +213,7 @@ def start_server(
     ``stop``.
     """
     if front_door is not None:
-        shadow = shadowing_binary(front_door, Path(sys.executable))
-        if shadow is not None:
-            pytest.fail(
-                f"{shadow} would be used instead of {front_door}; "
-                "remove it or run `make native` again",
-                pytrace=False,
-            )
+        refuse_shadowing(front_door)
     port = free_port()
     base = directory / ("front-door" if front_door else "direct")
     write_settings(base, front_door is not None)
@@ -231,19 +254,23 @@ def live_pair(
     module_args: Sequence[str] = (),
 ) -> Iterator[tuple[LiveServer, LiveServer]]:
     """A direct server and one behind the front door, both with the tiny model."""
+    refuse_shadowing(front_door)
     models = directory / "models"
     build_tiny_model(models)
-    servers = [
-        start_server(directory, models, module=module, module_args=module_args),
-        start_server(
-            directory,
-            models,
-            front_door=front_door,
-            module=module,
-            module_args=module_args,
-        ),
-    ]
+    servers: list[LiveServer] = []
     try:
+        servers.append(
+            start_server(directory, models, module=module, module_args=module_args)
+        )
+        servers.append(
+            start_server(
+                directory,
+                models,
+                front_door=front_door,
+                module=module,
+                module_args=module_args,
+            )
+        )
         for server in servers:
             server.wait_ready()
         yield servers[0], servers[1]
