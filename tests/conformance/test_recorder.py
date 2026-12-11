@@ -2,6 +2,7 @@
 """Tests for the golden HTTP recorder, its replay mode and the OpenAPI snapshot."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 
+from tests.conformance.native_bin import native_binary
 from tests.conformance.recorder import (
     GOLDEN_DIR,
     OPENAPI_SNAPSHOT,
@@ -20,7 +22,6 @@ from tests.conformance.recorder import (
     serve_on_uds,
 )
 
-CONFORM = REPO_ROOT / "native" / "target" / "debug" / "omlx-conform"
 SAMPLE_TEST = """
 from fastapi import FastAPI
 from fastapi.responses import Response
@@ -53,13 +54,16 @@ def socket_dir() -> Iterator[Path]:
         yield Path(directory)
 
 
-def run_pytest(*args: str) -> subprocess.CompletedProcess:
+def run_pytest(
+    *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n", "0", *args],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=600,
+        env=env,
     )
 
 
@@ -90,6 +94,7 @@ def test_serve_on_uds_reports_the_testclient_peer(socket_dir):
         ) as client,
     ):
         assert client.get("/peer").json() == ["testclient", 50000, "testserver"]
+    assert not socket.exists()
 
 
 def test_record_writes_every_exchange(socket_dir):
@@ -135,22 +140,19 @@ def test_record_and_replay_options_are_exclusive():
     assert "choose --omlx-http-record or --omlx-http-replay" in result.stderr
 
 
-def replay(golden_dir: Path, test_file: str) -> subprocess.CompletedProcess:
+def replay(
+    golden_dir: Path, *test_files: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     return run_pytest(
         "-p",
         "tests.conformance.recorder",
         f"--omlx-http-replay={golden_dir}",
-        f"--omlx-conform={CONFORM}",
-        test_file,
+        f"--omlx-conform={native_binary('omlx-conform')}",
+        *test_files,
+        env=env,
     )
 
 
-needs_conform = pytest.mark.skipif(
-    not CONFORM.exists(), reason=f"{CONFORM} is not built"
-)
-
-
-@needs_conform
 def test_replay_of_a_fresh_recording_has_no_difference(socket_dir):
     sample = socket_dir / "test_sample.py"
     sample.write_text(SAMPLE_TEST, encoding="utf-8")
@@ -176,14 +178,35 @@ def test_replay_of_a_fresh_recording_has_no_difference(socket_dir):
     assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
 
 
-@needs_conform
-def test_replay_of_the_committed_goldens_has_no_difference():
-    result = replay(GOLDEN_DIR, "tests/test_sse_keepalive.py")
+def test_replay_leaves_no_temporary_files(socket_dir):
+    tmp = socket_dir / "tmp"
+    tmp.mkdir()
+    result = replay(
+        GOLDEN_DIR,
+        "tests/test_sse_keepalive.py",
+        "-k",
+        "TestStreamingRoutesShareKeepaliveIdentity",
+        env={**os.environ, "TMPDIR": str(tmp)},
+    )
     assert result.returncode == 0, result.stdout
     assert "omlx-http-replay: 2 exchanges, 0 differences" in result.stdout
+    assert sorted(path.name for path in tmp.glob("omlx-http-*")) == []
 
 
-@needs_conform
+def test_replay_of_the_committed_goldens_has_no_difference():
+    result = replay(
+        GOLDEN_DIR,
+        "tests/integration/test_server_endpoints.py",
+        "tests/test_sse_keepalive.py",
+        "tests/test_api_auth.py",
+        "tests/test_server_queue_full_handler.py",
+    )
+    diffs = [line for line in result.stdout.splitlines() if line.startswith("DIFF")]
+    assert diffs == []
+    assert "omlx-http-replay: 261 exchanges, 0 differences" in result.stdout
+    assert result.returncode == 0, result.stdout
+
+
 def test_replay_reports_a_seeded_mutation(socket_dir):
     golden = (GOLDEN_DIR / "test_sse_keepalive.jsonl").read_text(encoding="utf-8")
     assert golden.count('\\"content\\":\\"Hi\\"') == 1
@@ -200,3 +223,45 @@ def test_replay_reports_a_seeded_mutation(socket_dir):
         '(message): text at /choices/0/delta/content golden "Ho there" != actual "Hi there"'
     ]
     assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
+
+
+def test_replay_reports_recorded_exchanges_no_test_requested(socket_dir):
+    lines = (GOLDEN_DIR / "test_sse_keepalive.jsonl").read_text(encoding="utf-8")
+    first = json.loads(lines.splitlines()[0])
+    extra = [
+        {**first, "seq": 7},
+        {**first, "test": "tests/test_sse_keepalive.py::TestGone::test_deleted"},
+    ]
+    (socket_dir / "test_sse_keepalive.jsonl").write_text(
+        lines + "".join(json.dumps(record) + "\n" for record in extra),
+        encoding="utf-8",
+    )
+    result = replay(socket_dir, "tests/test_sse_keepalive.py")
+    assert result.returncode == 1, result.stdout
+    diffs = [line for line in result.stdout.splitlines() if line.startswith("DIFF")]
+    assert diffs == [
+        "DIFF tests/test_sse_keepalive.py::TestGone::test_deleted: "
+        "recorded test did not run",
+        "DIFF tests/test_sse_keepalive.py::TestStreamingRoutesShareKeepaliveIdentity"
+        "::test_chat_completion_stream#7: recorded exchange was not requested",
+    ]
+    assert "omlx-http-replay: 2 exchanges, 2 differences, 0 not judged" in (
+        result.stdout
+    )
+
+
+def test_replay_does_not_judge_tests_a_selection_left_out():
+    selected = replay(
+        GOLDEN_DIR, "tests/test_sse_keepalive.py", "-k", "test_chat_completion_stream"
+    )
+    assert selected.returncode == 0, selected.stdout
+    assert "omlx-http-replay: 1 exchanges, 0 differences, 1 not judged" in (
+        selected.stdout
+    )
+    one = replay(
+        GOLDEN_DIR,
+        "tests/test_sse_keepalive.py::TestStreamingRoutesShareKeepaliveIdentity"
+        "::test_completion_stream",
+    )
+    assert one.returncode == 0, one.stdout
+    assert "omlx-http-replay: 1 exchanges, 0 differences, 1 not judged" in one.stdout

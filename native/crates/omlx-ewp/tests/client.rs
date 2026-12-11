@@ -5,13 +5,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use http::{Method, StatusCode};
 use omlx_ewp::client::{EwpClient, EwpError};
+use omlx_ewp::fake::FakeHost;
 use omlx_ewp::server::{KEEPALIVE_FRAME, bind, error_response, event_frame, event_stream_response};
-use omlx_ewp::types::{Event, GenerationRequest, Input, Out, Sampling};
+use omlx_ewp::types::{Event, EvictRequest, GenerationRequest, Input, Out, Sampling};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -217,4 +219,62 @@ async fn error_bodies_become_status_errors() {
         .await
         .unwrap();
     assert_eq!((status, body.len()), (StatusCode::NOT_FOUND, 0));
+}
+
+const AWKWARD_ID: &str = "a b/c%d é";
+const ENCODED_ID: &str = "a%20b%2Fc%25d%20%C3%A9";
+
+#[tokio::test]
+async fn ids_in_the_path_are_percent_encoded() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let router = Router::new().fallback(move |method: Method, uri: http::Uri| {
+        recorded
+            .lock()
+            .unwrap()
+            .push(format!("{method} {}", uri.path()));
+        async move {
+            if method == Method::DELETE {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                axum::Json(json!({"id": "m", "evicted": true})).into_response()
+            }
+        }
+    });
+    let served = serve(router);
+    served
+        .client
+        .evict(AWKWARD_ID, &EvictRequest::default())
+        .await
+        .unwrap();
+    served.client.delete_generation(AWKWARD_ID).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            format!("POST /_engine/v1/models/{ENCODED_ID}/evict"),
+            format!("DELETE /_engine/v1/generations/{ENCODED_ID}"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_fake_host_decodes_ids_in_the_path() {
+    let served = serve(FakeHost::new().router());
+    match served
+        .client
+        .evict(AWKWARD_ID, &EvictRequest::default())
+        .await
+        .unwrap_err()
+    {
+        EwpError::Status {
+            status,
+            code,
+            message,
+        } => assert_eq!(
+            (status, code.as_str(), message.as_str()),
+            (404, "model_not_found", "Model 'a b/c%d é' not found")
+        ),
+        other => panic!("expected status error, got {other:?}"),
+    }
+    served.client.delete_generation(AWKWARD_ID).await.unwrap();
 }

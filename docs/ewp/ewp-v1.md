@@ -65,7 +65,7 @@ Body `GenerationRequest`:
   message, or `{"type": "completion", "prompt": "..."}`. Messages and tools use the OpenAI chat shapes.
 - `sampling` (optional): `max_tokens` (at least 1), `temperature` (at least 0), `top_p`, `top_k`, `min_p`,
   `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `stop`, `seed`. An absent field takes the
-  host's default for the model.
+  value the public API would use for the model; the server that mounts the host supplies it.
 
 A request whose body is malformed is refused before the stream starts with 400 `invalid_request`. Otherwise the
 answer is `200` with `content-type: text/event-stream`. Each event is

@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 const LONG: u32 = 1024;
 const POLL: Duration = Duration::from_millis(20);
 const SETTLE: Duration = Duration::from_secs(10);
+const CALIBRATION_TOKENS: u32 = 64;
+const MAX_DROP_TOKENS: u32 = 1_000_000;
+const DROP_AFTER: usize = 3;
 const UNKNOWN_MODEL: &str = "ewp-conformance-no-such-model";
 
 /// What the suite runs against.
@@ -106,21 +109,21 @@ impl Suite<'_> {
         }
     }
 
-    async fn events(&self, request: &GenerationRequest) -> Result<Vec<Event>, String> {
+    async fn events(&self, request: &GenerationRequest) -> Result<Vec<(Event, String)>, String> {
         let mut stream = self.client.generate(request).await.map_err(text)?;
         let mut events = Vec::new();
-        while let Some(event) = stream.next().await.map_err(text)? {
+        while let Some(event) = stream.next_with_data().await.map_err(text)? {
             events.push(event);
         }
         Ok(events)
     }
 
     async fn finished(&self, request: &GenerationRequest) -> Result<Finished, String> {
-        let events = self.events(request).await?;
+        let (events, raw): (Vec<Event>, Vec<String>) =
+            self.events(request).await?.into_iter().unzip();
         let names: Vec<&str> = events.iter().map(Event::name).collect();
-        for event in &events {
-            let data: Value = serde_json::from_str(&event.data().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+        for (event, raw) in events.iter().zip(&raw) {
+            let data: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let definition = match event {
                 Event::Queued(_) => "Queued",
                 Event::Loading(_) => "Loading",
@@ -272,9 +275,12 @@ impl Suite<'_> {
     }
 
     async fn unknown_model(&self) -> Check {
-        let events = self
+        let events: Vec<Event> = self
             .events(&self.request("unknown", UNKNOWN_MODEL, 4))
-            .await?;
+            .await?
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
         let names: Vec<&str> = events.iter().map(Event::name).collect();
         ensure(names == ["queued", "error"], || format!("events {names:?}"))?;
         match &events[1] {
@@ -374,12 +380,60 @@ impl Suite<'_> {
         Ok(Verdict::Pass)
     }
 
-    async fn drop_aborts(&self) -> Check {
-        let request = self.request("drop", &self.options.model, LONG);
+    async fn token_rate(&self) -> Result<Result<f64, String>, String> {
+        let request = self.request("calibrate", &self.options.model, CALIBRATION_TOKENS);
         let mut stream = self.client.generate(&request).await.map_err(text)?;
-        loop {
+        let mut first: Option<(tokio::time::Instant, u64)> = None;
+        let mut last = None;
+        while let Some(event) = stream.next().await.map_err(text)? {
+            match event {
+                Event::Out(out) => {
+                    let now = tokio::time::Instant::now();
+                    first.get_or_insert((now, out.completion_tokens));
+                    last = Some((now, out));
+                }
+                Event::Error(error) => return Err(format!("error event {error:?}")),
+                Event::Queued(_) | Event::Loading(_) => {}
+            }
+        }
+        let (Some((start, from)), Some((end, terminal))) = (first, last) else {
+            return Err("no output".to_owned());
+        };
+        let to = terminal.completion_tokens;
+        // A model that stops by itself would also end the drop request within the settle window.
+        if terminal.finish_reason.as_deref() != Some("length") || to < u64::from(CALIBRATION_TOKENS)
+        {
+            return Ok(Err(format!(
+                "the calibration ended with finish_reason {:?} after {to} of {CALIBRATION_TOKENS} tokens",
+                terminal.finish_reason
+            )));
+        }
+        let tokens = to.saturating_sub(from);
+        if tokens < 2 {
+            return Ok(Err(format!("the calibration produced {to} tokens")));
+        }
+        Ok(Ok(tokens as f64 / (end - start).as_secs_f64()))
+    }
+
+    async fn drop_aborts(&self) -> Check {
+        let rate = match self.token_rate().await? {
+            Ok(rate) => rate,
+            Err(reason) => return Ok(Verdict::Skip(reason)),
+        };
+        // Natural completion must take three settle windows, so that idling in one proves the abort.
+        let needed = (rate * 3.0 * SETTLE.as_secs_f64()).ceil();
+        if !needed.is_finite() || needed > f64::from(MAX_DROP_TOKENS) {
+            return Ok(Verdict::Skip(format!(
+                "at {rate:.0} tokens/s a generation of {MAX_DROP_TOKENS} tokens ends within {:?}",
+                SETTLE * 3
+            )));
+        }
+        let request = self.request("drop", &self.options.model, needed as u32);
+        let mut stream = self.client.generate(&request).await.map_err(text)?;
+        let mut outs = 0;
+        while outs < DROP_AFTER {
             match stream.next().await.map_err(text)? {
-                Some(Event::Out(out)) if !out.finished => break,
+                Some(Event::Out(out)) if !out.finished => outs += 1,
                 Some(Event::Queued(_) | Event::Loading(_)) => {}
                 other => return Err(format!("no output before the end: {other:?}")),
             }

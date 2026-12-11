@@ -10,11 +10,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::server::{error_response, event_frame, event_stream_response};
 use crate::types::{
@@ -34,6 +34,8 @@ const DEFAULT_MAX_TOKENS: u32 = 16;
 const MODEL_BYTES: u64 = 1000;
 /// Pause before each token, so that a client can act while a generation runs.
 const TOKEN_INTERVAL: Duration = Duration::from_millis(2);
+/// Tokens after which a generation of [`Fault::StopEarly`] ends.
+pub const STOP_EARLY_TOKENS: u64 = 48;
 
 /// A protocol violation the fake host commits on purpose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,6 +45,13 @@ pub enum Fault {
     None,
     /// End a generation that reaches `max_tokens` without its terminal event.
     NoTerminal,
+    /// Keep generating to the end after the client closed the stream.
+    IgnoreDisconnect,
+    /// Send `new_token_ids: null` in every `out` event, which the schema forbids.
+    NullTokenIds,
+    /// End every generation after [`STOP_EARLY_TOKENS`] tokens with finish_reason `stop`,
+    /// as a model does that reaches its end-of-sequence token.
+    StopEarly,
 }
 
 #[derive(Debug, Default)]
@@ -241,6 +250,10 @@ impl Run {
             out.completion_tokens = self.produced;
             out.finished = self.produced == self.max_tokens;
             out.finish_reason = out.finished.then(|| "length".to_owned());
+            if self.shared.fault == Fault::StopEarly && self.produced == STOP_EARLY_TOKENS {
+                out.finished = true;
+                out.finish_reason = Some("stop".to_owned());
+            }
         }
         if out.finished {
             self.phase = Phase::Done;
@@ -295,6 +308,7 @@ async fn generations(State(shared): State<Arc<Shared>>, body: Bytes) -> Response
             &format!("generation '{}' is still running", request.id),
         );
     }
+    let fault = shared.fault;
     let run = Run {
         prompt_tokens: word_count(&request.input),
         max_tokens: u64::from(max_tokens),
@@ -303,13 +317,41 @@ async fn generations(State(shared): State<Arc<Shared>>, body: Bytes) -> Response
         shared,
         request,
     };
-    event_stream_response(stream::unfold(run, |mut run| async move {
+    let frames = stream::unfold(run, |mut run| async move {
         if run.phase == Phase::Tokens {
             tokio::time::sleep(TOKEN_INTERVAL).await;
         }
-        let frame = event_frame(&run.step()?).ok()?;
-        Some((frame, run))
-    }))
+        let event = run.step()?;
+        let frame = if run.shared.fault == Fault::NullTokenIds {
+            null_token_ids_frame(&event)
+        } else {
+            event_frame(&event)
+        };
+        Some((frame.ok()?, run))
+    });
+    if fault != Fault::IgnoreDisconnect {
+        return event_stream_response(frames);
+    }
+    let (sender, mut receiver) = mpsc::channel::<Bytes>(1);
+    tokio::spawn(async move {
+        let mut frames = std::pin::pin!(frames);
+        while let Some(frame) = frames.next().await {
+            // A closed receiver is ignored: this fault keeps generating regardless.
+            let _ = sender.send(frame).await;
+        }
+    });
+    event_stream_response(stream::poll_fn(move |context| receiver.poll_recv(context)))
+}
+
+fn null_token_ids_frame(event: &Event) -> Result<Bytes, serde_json::Error> {
+    let Event::Out(out) = event else {
+        return event_frame(event);
+    };
+    let mut data = serde_json::to_value(out)?;
+    if let Value::Object(members) = &mut data {
+        members.insert("new_token_ids".to_owned(), Value::Null);
+    }
+    Ok(Bytes::from(format!("event: out\ndata: {data}\n\n")))
 }
 
 async fn delete_generation(

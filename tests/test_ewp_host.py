@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -15,9 +16,7 @@ import mlx.core as mx
 import pytest
 from fastapi import FastAPI
 
-import omlx.server as server
 from omlx.engine.base import GenerationOutput
-from omlx.engine_pool import EnginePool
 from omlx.exceptions import (
     ModelLoadingError,
     ModelNotFoundError,
@@ -25,14 +24,15 @@ from omlx.exceptions import (
     SchedulerQueueFullError,
 )
 from omlx.worker.ewp_host import create_ewp_router
-from tests.conformance.recorder import REPO_ROOT, serve_on_uds
-from tests.conformance.tiny_model import MODEL_ID, build_tiny_model
+from tests.conformance.native_bin import native_binary
+from tests.conformance.recorder import serve_on_uds
+from tests.conformance.tiny_host import READY as TINY_HOST_READY
+from tests.conformance.tiny_model import MODEL_ID
 from tests.integration.test_server_endpoints import (
     MockEmbeddingEngineImpl,
     MockRerankerEngineImpl,
 )
 
-CONFORM = REPO_ROOT / "native" / "target" / "debug" / "omlx-conform"
 PREFIX = "/_engine/v1"
 CHAT = {"type": "chat", "messages": [{"role": "user", "content": "hello world"}]}
 
@@ -76,6 +76,7 @@ class StubEngine:
         self.calls: list[tuple] = []
         self.active = 0
         self.closed = threading.Event()
+        self.close_error: Exception | None = None
 
     def active_request_count(self) -> int:
         return self.active
@@ -93,6 +94,8 @@ class StubEngine:
         finally:
             self.active -= 1
             self.closed.set()
+            if self.close_error is not None:
+                raise self.close_error
 
     def stream_chat(self, messages, tools=None, **kwargs):
         self.calls.append(("chat", messages, tools, kwargs))
@@ -120,6 +123,8 @@ class StubPool:
         self.engines = engines
         self.entries = {model_id: StubEntry() for model_id in engines}
         self.load_error: Exception | None = None
+        self.load_gate: Gate | None = None
+        self.released = threading.Event()
         self.unload_result: bool | Exception = True
         self.unloads: list[tuple] = []
 
@@ -132,12 +137,15 @@ class StubPool:
             raise ModelNotFoundError(model_id, sorted(self.entries))
         if self.load_error is not None:
             raise self.load_error
+        if self.load_gate is not None:
+            await self.load_gate.wait()
         entry.engine = self.engines[model_id]
         entry.in_use += int(_lease)
         return entry.engine
 
     async def release_engine(self, model_id) -> None:
         self.entries[model_id].in_use -= 1
+        self.released.set()
 
     def get_status(self):
         return {
@@ -202,9 +210,13 @@ def parse_events(text: str) -> list[tuple[str, dict]]:
 def host_for(socket_dir):
     stack = []
 
-    def start(pool, keepalive_seconds: float = 10.0) -> Host:
+    def start(pool, keepalive_seconds: float = 10.0, resolve_sampling=None) -> Host:
         app = FastAPI()
-        app.include_router(create_ewp_router(lambda: pool, keepalive_seconds))
+        app.include_router(
+            create_ewp_router(
+                lambda: pool, keepalive_seconds, resolve_sampling=resolve_sampling
+            )
+        )
         socket = socket_dir / f"h{len(stack)}.sock"
         serving = serve_on_uds(app, socket)
         serving.__enter__()
@@ -291,6 +303,24 @@ def test_generation_stream_is_exact(host_for):
     names = [name for name, _ in host.events(request("g2"))]
     assert names == ["queued", "out", "out"]
     assert engine.calls[1][3] == {}
+
+
+def test_resolver_supplies_the_sampling_the_request_left_out(host_for):
+    engine = StubEngine([out("x", 1, finished=True)])
+    resolved = []
+
+    def resolve(model_id, explicit):
+        resolved.append((model_id, explicit))
+        return {"max_tokens": 4096, "temperature": 0.2, "top_p": 0.95, **explicit}
+
+    host = host_for(StubPool({"llm": engine}), resolve_sampling=resolve)
+    host.events(request("g1"))
+    host.events(request("g2", temperature=0, stop=["."]))
+    assert resolved == [("llm", {}), ("llm", {"temperature": 0.0, "stop": ["."]})]
+    assert [call[3] for call in engine.calls] == [
+        {"max_tokens": 4096, "temperature": 0.2, "top_p": 0.95},
+        {"max_tokens": 4096, "temperature": 0.0, "top_p": 0.95, "stop": ["."]},
+    ]
 
 
 def test_completion_input_and_unknown_fields(host_for):
@@ -448,6 +478,40 @@ def test_keepalive_comment_while_the_engine_is_silent(host_for):
     assert set(frames[2:-2]) == {": ka"}
 
 
+def test_keepalive_and_delete_while_the_model_loads(host_for):
+    engine = StubEngine([out("x", 1, finished=True)])
+    pool = StubPool({"llm": engine})
+    pool.load_gate = Gate()
+    host = host_for(pool, keepalive_seconds=0.01)
+    with host.client.stream(
+        "POST", f"{PREFIX}/generations", json=request("g1")
+    ) as live:
+        received = ""
+        for chunk in live.iter_text():
+            if not received.endswith(": ka\n\n") and (received + chunk).endswith(
+                ": ka\n\n"
+            ):
+                deleted = host.client.delete(f"{PREFIX}/generations/g1")
+                assert deleted.status_code == 204
+            received += chunk
+    frames = received.split("\n\n")
+    assert frames[:3] == [
+        'event: queued\ndata: {"id":"g1","model":"llm"}',
+        'event: loading\ndata: {"model":"llm"}',
+        ": ka",
+    ]
+    assert set(frames[2:-2]) == {": ka"}
+    assert frames[-2:] == [
+        'event: out\ndata: {"new_text":"","finished":true,"finish_reason":"abort",'
+        '"prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"tool_calls":null}',
+        "",
+    ]
+    assert pool.entries["llm"].in_use == 0
+    pool.load_gate.open()
+    assert pool.released.wait(10)
+    assert (pool.entries["llm"].in_use, engine.calls) == (0, [])
+
+
 def test_delete_ends_a_blocked_generation_with_abort(host_for):
     gate = Gate()
     engine = StubEngine([out("a", 4, cached_tokens=1), gate])
@@ -474,6 +538,24 @@ def test_delete_ends_a_blocked_generation_with_abort(host_for):
     }
     assert engine.closed.wait(10)
     assert (engine.active, host.pool.entries["llm"].in_use) == (0, 0)
+
+
+def test_lease_is_released_when_closing_the_stream_fails(host_for):
+    engine = StubEngine([out("x", 1, finished=True)])
+    engine.close_error = RuntimeError("abort failed")
+    pool = StubPool({"llm": engine})
+    host = host_for(pool)
+    with host.client.stream(
+        "POST", f"{PREFIX}/generations", json=request("g1")
+    ) as live:
+        received = ""
+        for chunk in live.iter_text():
+            received += chunk
+            if '"finished":true' in received:
+                break
+    assert [name for name, _ in parse_events(received)] == ["queued", "loading", "out"]
+    assert pool.released.wait(10)
+    assert pool.entries["llm"].in_use == 0
 
 
 def test_dropped_connection_aborts_the_generation(host_for):
@@ -705,32 +787,36 @@ def test_config_apply_is_reserved_and_routes_stay_out_of_openapi(host_for):
 
 
 @pytest.fixture
-def tiny_host(socket_dir, monkeypatch):
-    """The real pool with the tiny model, serving EWP and the public API on one socket."""
-    build_tiny_model(socket_dir / "models")
-    pool = EnginePool()
-    pool.discover_models([str(socket_dir / "models")])
-    monkeypatch.setattr(server._server_state, "engine_pool", pool)
-    monkeypatch.setattr(server._server_state, "default_model", MODEL_ID)
-    app = FastAPI()
-    app.include_router(create_ewp_router(lambda: pool))
+def tiny_host(socket_dir):
+    """The real pool with the tiny model, serving EWP and the public API on one socket.
 
-    @app.post("/_test/shutdown")
-    async def shutdown() -> None:
-        await pool.shutdown()
-
-    app.mount("/", server.app)
+    The pool runs in a child process: loading a real engine installs
+    process-wide patches that would change later tests of this process.
+    """
     socket = socket_dir / "tiny.sock"
-    with (
-        serve_on_uds(app, socket),
-        httpx.Client(
+    process = subprocess.Popen(
+        [sys.executable, "-m", "tests.conformance.tiny_host", socket_dir, socket],
+        cwd=Path(__file__).resolve().parent.parent,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout.readline() == f"{TINY_HOST_READY}\n"
+        with httpx.Client(
             transport=httpx.HTTPTransport(uds=str(socket)),
             base_url="http://testserver",
             timeout=60,
-        ) as client,
-    ):
-        yield Host(pool, client, socket)
-        assert client.post("/_test/shutdown").status_code == 200
+        ) as client:
+            yield Host(None, client, socket)
+            assert client.post("/_test/shutdown").status_code == 200
+        process.stdin.close()
+        assert process.wait(timeout=60) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        process.stdout.close()
 
 
 def test_ewp_text_equals_the_public_chat_stream(tiny_host):
@@ -789,10 +875,9 @@ def test_ewp_text_equals_the_public_chat_stream(tiny_host):
 
 
 def test_conformance_suite_passes_on_the_python_host(tiny_host):
-    if not CONFORM.exists():
-        pytest.skip(f"{CONFORM} is not built")
+    conform = native_binary("omlx-conform")
     result = subprocess.run(
-        [str(CONFORM), "ewp", "--uds", str(tiny_host.socket), "--model", MODEL_ID],
+        [str(conform), "ewp", "--uds", str(tiny_host.socket), "--model", MODEL_ID],
         capture_output=True,
         text=True,
         timeout=300,

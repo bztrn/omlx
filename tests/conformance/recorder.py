@@ -12,12 +12,13 @@ import base64
 import contextlib
 import copy
 import json
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +103,7 @@ def serve_on_uds(app: ASGIApp, path: Path) -> Iterator[None]:
         server.should_exit = True
         thread.join()
         listener.close()
+        path.unlink()
 
 
 def _body_fields(body: bytes) -> dict[str, str]:
@@ -155,6 +157,12 @@ class HttpGoldens:
         self.goldens: dict[tuple[str, int], dict[str, Any]] = {}
         self.replayed = 0
         self.differences: list[str] = []
+        self.consumed: set[tuple[str, int]] = set()
+        self.collected: set[str] = set()
+        self.narrowed: set[str] = set()
+        self.completed: set[str] = set()
+        self.incomplete: set[str] = set()
+        self.not_judged = 0
         self._stack = contextlib.ExitStack()
         self._sockets: dict[int, Path] = {}
         self._tmp = Path(tempfile.mkdtemp(prefix="omlx-http-"))
@@ -184,6 +192,7 @@ class HttpGoldens:
 
     def uninstall(self) -> None:
         _TestClientTransport.handle_request = self._original
+        shutil.rmtree(self._tmp)
 
     def start_test(self, nodeid: str) -> None:
         self.nodeid = nodeid
@@ -231,6 +240,7 @@ class HttpGoldens:
         if golden is None:
             self.differences.append(f"DIFF {self.nodeid}#{seq}: no recorded exchange")
             return self._original(transport, request)
+        self.consumed.add((self.nodeid, seq))
         case = self._tmp / "case.jsonl"
         actual = self._tmp / "actual.json"
         live = {**golden, "request": _request_record(request)}
@@ -277,11 +287,34 @@ class HttpGoldens:
             request=request,
         )
 
+    def judge_unrequested(self) -> None:
+        """Report recorded exchanges of collected modules that no test requested.
+
+        Exchanges of a test that a selection left out, or that did not pass,
+        are counted as not judged.
+        """
+        modules = {_module(nodeid) for nodeid in self.collected}
+        gone: set[str] = set()
+        for test, seq in sorted(self.goldens):
+            module = _module(test)
+            if module not in modules:
+                continue
+            if test in self.completed - self.incomplete:
+                if (test, seq) not in self.consumed:
+                    self.differences.append(
+                        f"DIFF {test}#{seq}: recorded exchange was not requested"
+                    )
+            elif test not in self.collected and module not in self.narrowed:
+                if test not in gone:
+                    gone.add(test)
+                    self.differences.append(f"DIFF {test}: recorded test did not run")
+            else:
+                self.not_judged += 1
+
     def write(self) -> None:
         by_module: dict[str, list[dict[str, Any]]] = {}
         for nodeid in sorted(self.records):
-            module = Path(nodeid.split("::", 1)[0]).stem
-            by_module.setdefault(module, []).extend(
+            by_module.setdefault(_module(nodeid), []).extend(
                 sorted(self.records[nodeid], key=lambda record: record["seq"])
             )
         self.record_dir.mkdir(parents=True, exist_ok=True)
@@ -291,6 +324,10 @@ class HttpGoldens:
                 for record in records
             )
             (self.record_dir / f"{module}.jsonl").write_text(text, encoding="utf-8")
+
+
+def _module(nodeid: str) -> str:
+    return Path(nodeid.split("::", 1)[0]).stem
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -311,6 +348,7 @@ def pytest_configure(config: pytest.Config) -> None:
     if replay_dir is not None and conform is None:
         raise pytest.UsageError("--omlx-http-replay needs --omlx-conform")
     goldens = HttpGoldens(record_dir, replay_dir, conform)
+    goldens.narrowed = {_module(arg) for arg in config.args if "::" in arg}
     goldens.install()
     config.stash[_GOLDENS] = goldens
 
@@ -330,6 +368,27 @@ def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
         goldens.finish_test()
 
 
+def pytest_itemcollected(item: pytest.Item) -> None:
+    goldens = item.config.stash.get(_GOLDENS, None)
+    if goldens is not None:
+        goldens.collected.add(item.nodeid)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    goldens = item.config.stash.get(_GOLDENS, None)
+    if goldens is None:
+        return report
+    if not report.passed:
+        goldens.incomplete.add(item.nodeid)
+    elif call.when == "call":
+        goldens.completed.add(item.nodeid)
+    return report
+
+
 def pytest_sessionfinish(session: pytest.Session) -> None:
     goldens = session.config.stash.get(_GOLDENS, None)
     if goldens is None:
@@ -337,7 +396,9 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     goldens.uninstall()
     if goldens.record_dir is not None:
         goldens.write()
-    elif goldens.differences:
+        return
+    goldens.judge_unrequested()
+    if goldens.differences:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
@@ -353,7 +414,7 @@ def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> Non
         terminalreporter.write_line(line)
     terminalreporter.write_line(
         f"omlx-http-replay: {goldens.replayed} exchanges, "
-        f"{len(goldens.differences)} differences"
+        f"{len(goldens.differences)} differences, {goldens.not_judged} not judged"
     )
 
 
