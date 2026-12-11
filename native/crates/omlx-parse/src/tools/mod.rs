@@ -8,6 +8,7 @@ use regex::Regex;
 use crate::py::{PyErr, PyErrKind, PyValue};
 
 pub mod coerce;
+pub mod dialects;
 pub mod spans;
 
 /// A parsed tool call. The caller assigns the `call_...` id.

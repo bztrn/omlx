@@ -29,11 +29,12 @@ pub fn serialize_tool_call_arguments(arguments: &PyValue) -> Result<String, PyEr
 }
 
 /// A tool call with serialized arguments, or `None` when they cannot be serialized.
+/// The name is stripped, as the `FunctionCall` validator does.
 pub fn build_tool_call(name: &str, arguments: &PyValue) -> Option<ToolCall> {
     serialize_tool_call_arguments(arguments)
         .ok()
         .map(|arguments| ToolCall {
-            name: name.to_string(),
+            name: py_strip(name).to_string(),
             arguments,
         })
 }
