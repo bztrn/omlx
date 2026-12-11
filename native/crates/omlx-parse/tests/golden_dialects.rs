@@ -49,11 +49,32 @@ fn attribute_function_goldens() {
 
 #[test]
 fn hermes_goldens() {
-    check_records("tool_calls/_parse_hermes_tool_calls.jsonl", 2, |rec| {
+    check_records("tool_calls/_parse_hermes_tool_calls.jsonl", 8, |rec| {
         Ok(text_and_calls(&parse_hermes_tool_calls(arg_str(
             rec, "text",
         ))))
     });
+}
+
+#[test]
+fn hermes_keeps_double_quoted_f_string_source_where_python_unparses_to_single_quotes() {
+    let (text, calls) = parse_hermes_tool_calls(
+        "Hi <|tool_call_start|>[write(a=f\"ls {d}\"), get_weather(city='\u{30d1}\u{30ea}')]<|tool_call_end|> bye",
+    );
+    assert_eq!(text, "Hi  bye");
+    let calls = calls.expect("both calls are kept");
+    let calls: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|c| (c.name.as_str(), c.arguments.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("write", r#"{"a": "f\"ls {d}\""}"#),
+            ("get_weather", "{\"city\": \"\u{30d1}\u{30ea}\"}"),
+        ],
+        "Python gives write {{\"a\": \"f'ls {{d}}'\"}}: ast.unparse normalizes the quotes"
+    );
 }
 
 #[test]

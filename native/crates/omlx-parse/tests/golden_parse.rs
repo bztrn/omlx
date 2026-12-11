@@ -15,7 +15,7 @@ fn replay(rec: &Value) -> Replay {
 
 #[test]
 fn parse_tool_calls_goldens() {
-    check_records("tool_calls/parse_tool_calls.jsonl", 714, |rec| {
+    check_records("tool_calls/parse_tool_calls.jsonl", 715, |rec| {
         let tok = profile(arg(rec, "tokenizer"));
         let tools = tools_arg(rec);
         let result = parse_tool_calls(

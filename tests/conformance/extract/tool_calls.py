@@ -347,8 +347,24 @@ REF_WITH_SIBLING = {
     "properties": {"v": {"$ref": "#/definitions/s", "maxLength": 2}},
 }
 
-# Inputs no corpus test feeds: how a recovered call is checked against its schema.
+def _hermes(body, fn="_parse_hermes_tool_calls"):
+    """A Hermes envelope holding ``body`` between two words of prose."""
+    text = f"Hi <|tool_call_start|>{body}<|tool_call_end|> bye"
+    if fn == "parse_tool_calls":
+        return fn, {"text": text, "tokenizer": None, "tools": None}
+    return fn, {"text": text}
+
+
+# Inputs no corpus test feeds: how a recovered call is checked against its
+# schema, and Hermes keyword values outside the literal subset.
 EXTRA_CALLS = [
+    _hermes("[write(a=lambda: 1), get_weather(city='\u30d1\u30ea')]"),
+    _hermes("[write(a=f'ls {d}'), get_weather(city='x')]"),
+    _hermes("[write(a=[x for x in y]), get_weather(city='x')]"),
+    _hermes("write(a=(yield))"),
+    _hermes("[f(a=(n := 3)), g(b=await x)]"),
+    _hermes("[f(lambda: 1, b=2)]"),
+    _hermes("[write(a=[x for x in y]), get_weather(city='x')]", "parse_tool_calls"),
     _qwen_recovery(_string_param({"format": "email"}, DRAFT7), "not-an-email"),
     _qwen_recovery(
         _string_param({"format": "date-time"}, "http://json-schema.org/draft-04/schema#"),

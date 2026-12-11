@@ -56,5 +56,5 @@ fn every_recorded_value_round_trips() {
             }
         }
     }
-    assert_eq!(checked, 1590);
+    assert_eq!(checked, 1598);
 }
