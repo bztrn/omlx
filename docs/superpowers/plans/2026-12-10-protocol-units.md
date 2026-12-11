@@ -1,14 +1,12 @@
 # Protocol Units (omlx-parse) Implementation Plan
 
-DRAFT - tasks being written
-
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Port the thinking parser, the in-scope tool-call parsers and `ToolCallStreamFilter` from Python to pure Rust in `native/crates/omlx-parse`, and prove them equal to the Python reference on recorded goldens, including at least 2,000 random chunkings per streaming corpus (exit criterion E8).
 
 **Architecture:** Task 1 records goldens at the function boundary by running the existing Python tests in-process, logging every outermost call to an in-scope function, then recomputing each output on clean reference code. Tokenizer inputs are captured as data (attribute values and lookup answers), and the external parsers that stay in Python (the tokenizer's native `tool_parser` and the K2 Horizon `parse_tool_groups` patch) are captured as call transcripts. The Rust crate has a small `py` layer that reproduces the Python semantics the parsers depend on (str whitespace and `\w`, `int()`/`float()`, `repr(float)`, the `json` module, and the `ast` subset used by `literal_eval`/`unparse`), then the units themselves: `thinking`, `tools::{coerce, spans, dialects, gemma4, parse}` and `stream_filter`. External parsers come in through a trait so the goldens can replay them.
 
-**Tech Stack:** Rust 1.97 (edition 2024, workspace `rust-version = "1.90"`), crates regex 1.13, serde_json 1.0 (`preserve_order`), indexmap 2.14, memchr 2.8, aho-corasick 1.1, thiserror 2.0, jsonschema 0.65 (`default-features = false`, added to omlx-parse in Task 9), proptest 1.12 (dev). Python 3.12.3 with pytest 9.1.1 for the extractors.
+**Tech Stack:** Rust 1.97 (edition 2024, workspace `rust-version = "1.90"`), crates regex 1.13, serde_json 1.0 (`preserve_order`), indexmap 2.14, memchr 2.8, aho-corasick 1.1, thiserror 2.0, jsonschema 0.65 (`default-features = false`, added to omlx-parse in Task 10), proptest 1.12 (dev). Python 3.12.3 with pytest 9.1.1 for the extractors.
 
 **Spec:** `docs/superpowers/specs/2026-12-10-native-rewrite-design.md` (track D, rulings R4 and R5, exit criterion E8).
 
@@ -67,11 +65,11 @@ Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
 
 Each item names the test that guards it; the test lives in the owning task.
 
-1. **Non-ASCII slicing and char-count limits.** Byte/char confusion panics on a char boundary or shifts a limit. Guard: `golden_spans.rs::json_value_end_counts_chars_not_bytes` and `golden_stream_filter.rs::cjk_prose_before_a_partial_marker` (Tasks 6 and 10).
+1. **Non-ASCII slicing and char-count limits.** Byte/char confusion panics on a char boundary or shifts a limit. Guard: `golden_spans.rs::json_value_end_counts_chars_not_bytes` and `golden_stream_filter.rs::cjk_prose_before_a_partial_marker` (Tasks 6 and 9).
 2. **Python whitespace (`\x1c`..`\x1f`, U+3000).** `trim()` keeps `\x1c`, Python `strip()` removes it. Guard: `py_core.rs::is_space_matches_python` (Task 2) and `golden_thinking.rs::python_whitespace_around_leading_think` (Task 4).
 3. **Number formatting in arguments.** Floats must print as Python `repr`, big ints exactly, `NaN`/`Infinity` as Python `json.dumps` does, `1e400` as `inf`. Guard: `py_core.rs::float_repr_matches_python`, `golden_coerce.rs::coerce_numbers_like_python` and `golden_coerce.rs::build_tool_call_drops_unserializable_arguments` (Tasks 2 and 5).
-4. **Chunk boundaries inside multibyte markers.** A feed boundary inside `｜` of `<｜DSML｜tool_calls>` must withhold the partial marker, not leak or panic. Guard: `golden_stream_filter.rs::dsml_marker_split_inside_a_multibyte_char` plus the 2,079 recorded chunkings (Task 10).
-5. **Adversarial size and nesting stay bounded and linear.** 262,144-char bounds, JSON depth and `ast` depth limits must return the Python outcome without stack overflow or quadratic rescans. Guard: `golden_spans.rs::json_value_end_bound_is_262144_chars` (Task 6), `py_expr.rs::hermes_depth_limits` (Task 3), `golden_dialects.rs::hermes_drops_a_call_too_deep_to_render` (Task 7) and `golden_stream_filter.rs::long_unterminated_envelope_is_linear` (Task 10).
+4. **Chunk boundaries inside multibyte markers.** A feed boundary inside `｜` of `<｜DSML｜tool_calls>` must withhold the partial marker, not leak or panic. Guard: `golden_stream_filter.rs::dsml_marker_split_inside_a_multibyte_char` plus the 2,079 recorded chunkings (Task 9).
+5. **Adversarial size and nesting stay bounded and linear.** 262,144-char bounds, JSON depth and `ast` depth limits must return the Python outcome without stack overflow or quadratic rescans. Guard: `golden_spans.rs::json_value_end_bound_is_262144_chars` (Task 6), `py_expr.rs::hermes_depth_limits` (Task 3), `golden_dialects.rs::hermes_drops_a_call_too_deep_to_render` (Task 7) and `golden_stream_filter.rs::long_unterminated_envelope_is_linear` (Task 9).
 
 ---
 
@@ -80,7 +78,7 @@ Each item names the test that guards it; the test lives in the owning task.
 ```
 native/crates/omlx-parse/
   INVENTORY.md                 Task 1: in-scope and out-of-scope functions, owner task, golden file
-  Cargo.toml                   Task 9 adds jsonschema
+  Cargo.toml                   Task 10 adds jsonschema
   src/lib.rs                   module declarations, crate docs
   src/py/mod.rs                PyErr, PyErrKind, re-exports
   src/py/text.rs               is_space, py_strip, is_word, char helpers
@@ -100,7 +98,7 @@ native/crates/omlx-parse/
   tests/common/tools.rs        Task 5: tokenizer profile decoding, transcript replay, ToolCall wire
   tests/py_core.rs, tests/golden_wire.rs (Task 2), tests/py_expr.rs (3), golden_thinking.rs (4),
   golden_coerce.rs (5), golden_spans.rs (6), golden_dialects.rs (7), golden_gemma4.rs (8),
-  golden_parse.rs (9), golden_stream_filter.rs (10)
+  golden_stream_filter.rs (9), golden_parse.rs (10)
 tests/conformance/extract/{tool_calls,thinking,stream_filter}.py
 tests/conformance/test_extract_{tool_calls,thinking,stream_filter}.py
 tests/conformance/goldens/unit/{tool_calls,thinking,stream_filter}/*.jsonl
@@ -179,8 +177,8 @@ If a corpus test changes upstream, Task 1's extractor test fails first; regenera
 | 6 | Spans, boundaries and tag repair | `tools::spans`: JSON value end, XML boundaries, naked calls, marker spans |
 | 7 | Dialect parsers | `tools::dialects`: xml, namespaced, attribute-function, hermes, bracket |
 | 8 | Gemma4 arguments, name remap and K2 groups | `tools::gemma4` |
-| 9 | Public parse entry points | `tools::parse`: `parse_tool_calls`, `parse_qwen_tool_calls` and the thinking-aware wrappers |
-| 10 | Tool-call stream filter | `stream_filter::ToolCallStreamFilter`, against 305 sessions and 2,079 chunkings |
+| 9 | Tool-call stream filter | `stream_filter::ToolCallStreamFilter`, against 305 sessions and 2,079 chunkings |
+| 10 | Public parse entry points | `tools::parse`: `parse_tool_calls`, `parse_qwen_tool_calls` and the thinking-aware wrappers (they use the stream filter) |
 | 11 | Exit check (E8) | Run every golden replay, lint, and the extractor reproduction tests on the merged branch |
 
 ---
@@ -240,14 +238,14 @@ Source of truth for what the crate ports. Line numbers are `omlx/api/*.py` at ba
 | tool_calling.py:1897 `_parse_gemma4_tool_call_fallback` | `tools::gemma4::parse_gemma4_tool_call_fallback` | 8 | tool_calls/_parse_gemma4_tool_call_fallback |
 | tool_calling.py:1966 `_remap_tool_call_names` | `tools::gemma4::remap_tool_call_names` | 8 | tool_calls/_remap_tool_call_names |
 | tool_calling.py:2009 `_parse_k2_tool_calls` | `tools::gemma4::parse_k2_tool_calls` | 8 | via callers |
-| tool_calling.py:2030-2352 `parse_tool_calls` | `tools::parse::parse_tool_calls` | 9 | tool_calls/parse_tool_calls |
-| tool_calling.py:2355 `sanitize_tool_call_markup` | `tools::parse::sanitize_tool_call_markup` | 9 | tool_calls/sanitize_tool_call_markup |
+| tool_calling.py:2030-2352 `parse_tool_calls` | `tools::parse::parse_tool_calls` | 10 | tool_calls/parse_tool_calls |
+| tool_calling.py:2355 `sanitize_tool_call_markup` | `tools::parse::sanitize_tool_call_markup` | 10 | tool_calls/sanitize_tool_call_markup |
 | tool_calling.py:2376,2389 `_extract_tool_names`, `_opens_call` | `tools::{extract_tool_names, opens_call}` | 5 | via callers |
-| tool_calling.py:2396 `parse_qwen_tool_calls` | `tools::parse::parse_qwen_tool_calls` | 9 | tool_calls/parse_qwen_tool_calls |
-| tool_calling.py:2516 `extract_tool_calls_with_thinking` | `tools::parse::extract_tool_calls_with_thinking` | 9 | tool_calls/extract_tool_calls_with_thinking |
-| tool_calling.py:2656 `parse_tool_calls_with_thinking_fallback` | `tools::parse::parse_tool_calls_with_thinking_fallback` | 9 | tool_calls/parse_tool_calls_with_thinking_fallback |
-| tool_calling.py:2689 `ToolCallStreamSegment` | `stream_filter::StreamSegment` | 10 | stream_filter/* |
-| tool_calling.py:2696-3868 `ToolCallStreamFilter` | `stream_filter::ToolCallStreamFilter` | 10 | stream_filter/sessions, chunkings |
+| tool_calling.py:2396 `parse_qwen_tool_calls` | `tools::parse::parse_qwen_tool_calls` | 10 | tool_calls/parse_qwen_tool_calls |
+| tool_calling.py:2516 `extract_tool_calls_with_thinking` | `tools::parse::extract_tool_calls_with_thinking` | 10 | tool_calls/extract_tool_calls_with_thinking |
+| tool_calling.py:2656 `parse_tool_calls_with_thinking_fallback` | `tools::parse::parse_tool_calls_with_thinking_fallback` | 10 | tool_calls/parse_tool_calls_with_thinking_fallback |
+| tool_calling.py:2689 `ToolCallStreamSegment` | `stream_filter::StreamSegment` | 9 | stream_filter/* |
+| tool_calling.py:2696-3868 `ToolCallStreamFilter` | `stream_filter::ToolCallStreamFilter` | 9 | stream_filter/sessions, chunkings |
 
 ## Out of scope
 
@@ -4536,4 +4534,707 @@ MSG
 ```
 
 ---
+
+### Task 7: Dialect parsers
+
+**Model:** opus
+**Chain:** protocol-units
+**Depends on:** 3, 5, 6
+
+**Files:**
+- Modify: `native/crates/omlx-parse/src/tools/mod.rs` (add `pub mod dialects;` after `pub mod spans;`)
+- Create: `native/crates/omlx-parse/src/tools/dialects.rs`
+- Create: `native/crates/omlx-parse/tests/golden_dialects.rs`
+
+**Interfaces:**
+- Consumes:
+  - Task 2: `py::json::{loads, raw_decode}`, `py::text::{py_strip, is_space, RE_WORD, RE_SPACE}`, `py::{PyValue, PyDict, PyErr, PyErrKind}`.
+  - Task 3: `py::expr::{Expr, Keyword, parse_eval(text: &str) -> Result<Expr, PyErr>, literal_eval_expr(e: &Expr) -> Result<PyValue, PyErr>, unparse(e: &Expr) -> Result<String, PyErr>}`.
+  - Task 5: `tools::{ToolCall, ParseResult, extract_tool_names}`, `tools::coerce::{build_tool_call(name: &str, arguments: &PyValue) -> Option<ToolCall>, coerce_param_value(val: &str, key: &str, props: &PyDict, func_name: &str) -> PyValue, tool_param_properties(func_name: &str, tools: Option<&PyValue>) -> PyDict}`; `tests/common::tools::{text_and_calls, tools_arg}`.
+  - Task 6: `tools::spans::{iter_xml_parameters, iter_attr_xml_parameters, attr_function_open_at, attr_element_open_search, find_attr_function_span, AttrOpen, marker_payloads, strip_marker_spans, repair_parameter_open_tags}`.
+- Produces (`omlx_parse::tools::dialects`):
+
+```rust
+pub fn parse_xml_tool_calls(text: &str, tools: Option<&PyValue>) -> ParseResult;                        // line 959
+pub fn parse_namespaced_tool_calls(text: &str, namespace: &str, tools: Option<&PyValue>) -> ParseResult; // line 1070
+pub fn parse_attribute_function_tool_calls(text: &str, tools: Option<&PyValue>, bare_invoke: bool) -> ParseResult; // line 1118
+pub fn parse_hermes_tool_calls(text: &str) -> ParseResult;                                              // line 1195
+pub fn parse_bracket_tool_calls(text: &str) -> ParseResult;                                             // line 1295
+```
+
+**Semantics:** port `omlx/api/tool_calling.py` lines 959-1379. Points the goldens alone do not make obvious:
+- Every `re` pattern is translated with Python semantics: `\s` is `RE_SPACE`, `\w` is `RE_WORD`, `.` without `re.DOTALL` excludes only `\n`, lazy `(.*?)` with a literal terminator becomes "up to the first terminator" (write it with `str::find`, not a regex). `re.sub(pattern, "", text)` with a lazy envelope pattern removes non-overlapping spans left to right.
+- `parsed.get(...)` on a non-dict JSON value raises `AttributeError` in Python, which the parsers catch; in Rust a non-`Dict` decode takes the same fallback branch.
+- Hermes (line 1195): a JSON object payload first; otherwise `parse_eval`; a `List` body yields its elements, any other body is one candidate; only `Call` candidates whose `func` is a `Name` (its id) or an `Attribute` (its `unparse`; a `RecursionError` skips the call) are kept. Keyword arguments with `arg: None` (`**kw`) are skipped. Each keyword value is `literal_eval_expr`, falling back to `unparse` text on any `PyErr`; when `unparse` also fails the whole call is dropped (see the test `hermes_drops_a_call_too_deep_to_render`). Calls whose arguments do not serialize are dropped by `build_tool_call`.
+- `strip()` is `py_strip` everywhere. Logging is not ported.
+
+- [ ] **Step 1: Write the failing tests.** Add `pub mod dialects;` to `native/crates/omlx-parse/src/tools/mod.rs` after `pub mod spans;`. Create `native/crates/omlx-parse/tests/golden_dialects.rs` (the 331/332-term boundary was measured with the Python reference, see Task 3):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::tools::{text_and_calls, tools_arg};
+use common::{arg_str, check_records};
+use omlx_parse::tools::dialects::{
+    parse_attribute_function_tool_calls, parse_bracket_tool_calls, parse_hermes_tool_calls,
+    parse_namespaced_tool_calls, parse_xml_tool_calls,
+};
+
+#[test]
+fn xml_goldens() {
+    check_records("tool_calls/_parse_xml_tool_calls.jsonl", 33, |rec| {
+        let tools = tools_arg(rec);
+        Ok(text_and_calls(&parse_xml_tool_calls(
+            arg_str(rec, "text"),
+            tools.as_ref(),
+        )))
+    });
+}
+
+#[test]
+fn namespaced_goldens() {
+    check_records("tool_calls/_parse_namespaced_tool_calls.jsonl", 3, |rec| {
+        let tools = tools_arg(rec);
+        Ok(text_and_calls(&parse_namespaced_tool_calls(
+            arg_str(rec, "text"),
+            arg_str(rec, "namespace"),
+            tools.as_ref(),
+        )))
+    });
+}
+
+#[test]
+fn attribute_function_goldens() {
+    check_records(
+        "tool_calls/_parse_attribute_function_tool_calls.jsonl",
+        2,
+        |rec| {
+            let tools = tools_arg(rec);
+            Ok(text_and_calls(&parse_attribute_function_tool_calls(
+                arg_str(rec, "text"),
+                tools.as_ref(),
+                false,
+            )))
+        },
+    );
+}
+
+#[test]
+fn hermes_goldens() {
+    check_records("tool_calls/_parse_hermes_tool_calls.jsonl", 2, |rec| {
+        Ok(text_and_calls(&parse_hermes_tool_calls(arg_str(
+            rec, "text",
+        ))))
+    });
+}
+
+#[test]
+fn bracket_goldens() {
+    check_records("tool_calls/_parse_bracket_tool_calls.jsonl", 6, |rec| {
+        Ok(text_and_calls(&parse_bracket_tool_calls(arg_str(
+            rec, "text",
+        ))))
+    });
+}
+
+#[test]
+fn hermes_drops_a_call_too_deep_to_render() {
+    let chain = |n: usize| vec!["1"; n].join("+");
+    let wrap = |body: String| format!("<|tool_call_start|>[f(a={body})]<|tool_call_end|>");
+    let (text, calls) = parse_hermes_tool_calls(&wrap(chain(331)));
+    assert_eq!(text, "");
+    let calls = calls.expect("a 331-term chain renders");
+    assert_eq!(
+        calls[0].arguments,
+        format!("{{\"a\": \"{}\"}}", vec!["1"; 331].join(" + "))
+    );
+    let deep = wrap(chain(332));
+    let (text, calls) = parse_hermes_tool_calls(&deep);
+    assert_eq!(text, deep);
+    assert_eq!(calls, None);
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_dialects`
+Expected: compile error, `file not found for module dialects`.
+
+- [ ] **Step 2: Implement `native/crates/omlx-parse/src/tools/dialects.rs`** with the five functions and the semantics above. Keep the file under 900 lines; a private helper per Python branch is fine.
+
+- [ ] **Step 3: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_dialects --test golden_spans --test golden_coerce --test py_expr`
+Expected: `golden_dialects`: `test result: ok. 6 passed`; `golden_spans` 7, `golden_coerce` 5 and `py_expr` 4 keep passing.
+
+- [ ] **Step 4: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 5: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src/tools native/crates/omlx-parse/tests/golden_dialects.rs
+git commit -F - <<'MSG'
+feat: port the xml, namespaced, attribute, hermes and bracket dialects
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 8: Gemma4 arguments, name remap and K2 groups
+
+**Model:** opus
+**Chain:** protocol-units
+**Depends on:** 5, 6
+
+**Files:**
+- Modify: `native/crates/omlx-parse/src/tools/mod.rs` (add `pub mod gemma4;` after `pub mod dialects;`)
+- Create: `native/crates/omlx-parse/src/tools/gemma4.rs`
+- Create: `native/crates/omlx-parse/tests/golden_gemma4.rs`
+
+**Interfaces:**
+- Consumes: Task 2 `py::json::{loads, dumps}`, `py::text::{is_space, py_strip}`, `py::{PyValue, PyDict, PyErr, PyErrKind}`; Task 5 `tools::{ToolCall, ParseResult, ExternalParsers, extract_tool_names}`, `tools::coerce::build_tool_call`, `tests/common::tools::{calls_from_wire, calls_to_wire, tools_arg}`; Task 6 `tools::spans::skip_ws`.
+- Produces (`omlx_parse::tools::gemma4`):
+
+```rust
+pub const GEMMA4_STR_DELIM: &str = "<|\"|>";
+pub const GEMMA4_MAX_ARGS_LEN: usize = 262_144;   // chars
+pub const GEMMA4_MAX_DEPTH: usize = 64;
+pub fn gemma4_args_to_json_robust(args_str: &str) -> Result<PyValue, PyErr>;    // line 1540; Ok is always a Dict
+pub fn parse_gemma4_tool_call_fallback(text: &str) -> Result<PyValue, PyErr>;   // line 1897; Dict or List, ValueError when no call
+pub fn remap_tool_call_names(tool_calls: &mut [ToolCall], tools: Option<&PyValue>); // line 1966, in place
+pub fn parse_k2_tool_calls(text: &str, tools: Option<&PyValue>, external: &dyn ExternalParsers) -> ParseResult; // line 2009
+```
+
+**Semantics:** port `omlx/api/tool_calling.py` lines 1369-2029.
+- `_Gemma4ArgsTooComplexError` is a `ValueError` whose message starts with the Python text; the orchestration in `gemma4_args_to_json_robust` (line 1540) distinguishes it from ordinary failures, so keep that distinction internally (a private error enum or a flag) and return `PyErrKind::ValueError` outward.
+- The heads `_GEMMA4_CALL_HEAD` and `_GEMMA4_CALL_HEAD_PAREN` and the legacy parser use the third-party `regex` module: its `\w` and `\s` are Rust regex `\w` and `\s` (not `RE_WORD`/`RE_SPACE`). Patterns without look-around translate directly (Rust `regex` uses leftmost-first semantics like Python for alternation and lazy quantifiers); the look-behind `(?<=[{,])\s*(\w+)\s*:` of the legacy step 3 becomes a scanner that only matches right after `{` or `,`.
+- Lengths and limits (`GEMMA4_MAX_ARGS_LEN`, the span scan `limit`) count chars.
+- `parse_k2_tool_calls` calls `external.k2_groups(text, tools)`; the result is `[cleaned_text, calls]` where each call is a dict with `name` and `arguments`. Any `PyErr`, a malformed result, or a call that `build_tool_call` drops returns `(text.to_string(), None)`. An empty call list gives `(cleaned_text, None)`.
+- `remap_tool_call_names` rewrites `name` in place exactly as line 1966 does (namespaced names such as `google:mcp:text_generation:create-pdf-file` map to a declared tool name).
+
+- [ ] **Step 1: Write the failing tests.** Add `pub mod gemma4;` to `native/crates/omlx-parse/src/tools/mod.rs` after `pub mod dialects;`. Create `native/crates/omlx-parse/tests/golden_gemma4.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::tools::{calls_from_wire, calls_to_wire, tools_arg};
+use common::{arg, arg_str, check_records, read_jsonl, to_wire};
+use omlx_parse::tools::gemma4::{
+    gemma4_args_to_json_robust, parse_gemma4_tool_call_fallback, remap_tool_call_names,
+};
+
+#[test]
+fn args_to_json_robust_goldens() {
+    check_records("tool_calls/_gemma4_args_to_json_robust.jsonl", 24, |rec| {
+        gemma4_args_to_json_robust(arg_str(rec, "args_str")).map(|v| to_wire(&v))
+    });
+}
+
+#[test]
+fn fallback_goldens() {
+    check_records(
+        "tool_calls/_parse_gemma4_tool_call_fallback.jsonl",
+        32,
+        |rec| parse_gemma4_tool_call_fallback(arg_str(rec, "text")).map(|v| to_wire(&v)),
+    );
+    let raising = read_jsonl("tool_calls/_parse_gemma4_tool_call_fallback.jsonl")
+        .iter()
+        .filter(|rec| rec.get("raises").is_some())
+        .count();
+    assert_eq!(raising, 5);
+}
+
+#[test]
+fn remap_tool_call_names_goldens() {
+    let records = read_jsonl("tool_calls/_remap_tool_call_names.jsonl");
+    assert_eq!(records.len(), 8);
+    for (n, rec) in records.iter().enumerate() {
+        let mut calls = calls_from_wire(arg(rec, "tool_calls"));
+        remap_tool_call_names(&mut calls, tools_arg(rec).as_ref());
+        assert_eq!(
+            calls_to_wire(&Some(calls)),
+            rec["tool_calls_after"],
+            "record {n}"
+        );
+    }
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_gemma4`
+Expected: compile error, `file not found for module gemma4`.
+
+- [ ] **Step 2: Implement `native/crates/omlx-parse/src/tools/gemma4.rs`** to the interface and semantics above (`_squote_close_positions`, `_scan_gemma4_args_span`, `_gemma4_transcode_to_json` and `_gemma4_args_to_json_legacy` become private functions of the same names without the underscore). Iterative scanning only; the depth bound is `GEMMA4_MAX_DEPTH`.
+
+- [ ] **Step 3: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_gemma4 --test golden_dialects`
+Expected: `golden_gemma4`: `test result: ok. 3 passed`; `golden_dialects`: 6 passed.
+
+- [ ] **Step 4: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 5: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src/tools native/crates/omlx-parse/tests/golden_gemma4.rs
+git commit -F - <<'MSG'
+feat: port Gemma4 argument parsing, name remap and K2 groups
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 9: Tool-call stream filter
+
+**Model:** opus
+**Chain:** protocol-units
+**Depends on:** 5, 6, 8
+
+**Files:**
+- Modify: `native/crates/omlx-parse/src/lib.rs` (add `pub mod stream_filter;` after `pub mod py;`, keeping the list alphabetical: `py`, `stream_filter`, `thinking`, `tools`)
+- Create: `native/crates/omlx-parse/src/stream_filter.rs` (split into `src/stream_filter/mod.rs` plus private submodules if it passes 900 lines)
+- Create: `native/crates/omlx-parse/tests/golden_stream_filter.rs`
+
+**Interfaces:**
+- Consumes: Task 2 `py::text::{is_space, char_len, char_prefix, RE_WORD, RE_SPACE}`; Task 5 `tools::{TokenizerProfile, ExternalParsers, NoExternalParsers, is_mimo_tool_template, extract_tool_names}`, `tests/common::tools::{Replay, profile}` (`Replay::restart(&self)` starts both transcripts over; `Replay` is `Send + Sync`); Task 6 `tools::spans::{XmlFunctionBoundary, json_value_end_bytes, naked_function_end, skip_ws, xml_function_payload_end, find_marker_span_end, attr_function_open_at, attr_element_open_search, XML_FUNCTION_OPEN, XML_FUNCTION_CLOSE}`; Task 8 `tools::gemma4::{parse_k2_tool_calls(text: &str, tools: Option<&PyValue>, external: &dyn ExternalParsers) -> ParseResult, GEMMA4_MAX_ARGS_LEN}`.
+- Produces (`omlx_parse::stream_filter`; Task 10 uses `new` and `find_start_envelope`):
+
+```rust
+pub enum SegmentKind { Content, Envelope }
+impl SegmentKind { pub fn as_str(&self) -> &'static str; }          // "content" | "envelope"
+pub struct StreamSegment { pub kind: SegmentKind, pub text: String }
+pub struct FilterOptions { pub tool_names: BTreeSet<String>, pub consume_dsml_separator: bool, pub capture_ordered_segments: bool }
+pub struct ToolCallStreamFilter;
+impl ToolCallStreamFilter {
+    pub fn new(tokenizer: Option<&TokenizerProfile>, options: FilterOptions, external: Arc<dyn ExternalParsers + Send + Sync>) -> Self;
+    pub fn active(&self) -> bool;
+    pub fn feed(&mut self, text: &str) -> String;
+    pub fn finish(&mut self) -> String;
+    pub fn take_recovery_candidate(&mut self) -> String;
+    pub fn recovery_candidate_is_payload(&self) -> bool;
+    pub fn take_completed_envelopes(&mut self) -> Vec<String>;
+    pub fn take_ordered_segments(&mut self) -> Vec<StreamSegment>;
+    pub fn completed_envelope_overflowed(&self) -> bool;
+    pub fn envelope_open(&self) -> bool;
+    pub fn call_markup_seen(&self) -> bool;
+    /// `_find_start_envelope(text, start)`: (index, consume_len, close marker to wait for); byte offsets.
+    pub fn find_start_envelope(&self, text: &str, start: usize) -> Option<(usize, usize, Option<String>)>;
+}
+```
+
+**Semantics:** port `ToolCallStreamFilter` and `ToolCallStreamSegment` (`omlx/api/tool_calling.py` lines 2689-3868) method by method; private methods keep their Python names without the leading underscore.
+- Python passes `tools` and derives the registered names (line 2753); here the caller passes the names. The golden sessions record `tool_names` already derived. `getattr(tokenizer, "tool_call_start", None)` is `tokenizer.and_then(|t| t.tool_call_start.as_deref())`; `None` becomes `""` exactly as line 2739 does, and an explicit `""` end marker is kept (the `[TOOL_CALLS]` sessions depend on it).
+- `_parse_k2_tool_calls(raw)` (no tools) is `parse_k2_tool_calls(raw, None, &*self.external)`.
+- All length arithmetic that Python does on `str` counts chars: `_partial_prefix_len`, `_partial_suffix_len`, `marker[:n]`, `_COMPLETED_ENVELOPE_MAX_COUNT = 16`, `_COMPLETED_ENVELOPE_MAX_BYTES = 2 * 1024 * 1024` (despite its name Python adds `len(completed)`, so the budget counts chars), the cap `max(128, 512, longest_tool_name + 64)` of `_partial_suffix_len`. Keep internal positions as byte offsets and never slice inside a char: a withheld partial marker may end in the middle of `｜` only as whole chars of the incoming text.
+- The buffer must stay linear: positions found by searching restart from the last scanned offset as in Python (the JSON scan state of `_advance_json_scan`, the `cache` of `_find_start_envelope`), so a long unterminated envelope is not rescanned per chunk (test `long_unterminated_envelope_is_linear`).
+- `re` patterns of `__init__` (`_namespaced_open_re`, `_bracket_call_re`) translate with `RE_WORD`/`RE_SPACE`; the bracket pattern's lazy `({.*?})` with DOTALL is `(?s)` in Rust.
+
+- [ ] **Step 1: Write the failing tests.** Create `native/crates/omlx-parse/tests/golden_stream_filter.rs` (the last three tests' expected outputs were printed by the Python reference):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use common::read_jsonl;
+use common::tools::{Replay, profile};
+use omlx_parse::stream_filter::{FilterOptions, ToolCallStreamFilter};
+use omlx_parse::tools::{NoExternalParsers, TokenizerProfile};
+use serde_json::{Value, json};
+
+fn build(session: &Value, replay: Arc<Replay>) -> ToolCallStreamFilter {
+    let tool_names: BTreeSet<String> = session["tool_names"]
+        .as_array()
+        .expect("tool_names")
+        .iter()
+        .map(|n| n.as_str().expect("tool name").to_string())
+        .collect();
+    let options = FilterOptions {
+        tool_names,
+        consume_dsml_separator: session["consume_dsml_separator"].as_bool().expect("flag"),
+        capture_ordered_segments: session["capture_ordered_segments"].as_bool().expect("flag"),
+    };
+    ToolCallStreamFilter::new(profile(&session["tokenizer"]).as_ref(), options, replay)
+}
+
+fn run_op(filter: &mut ToolCallStreamFilter, op: &Value) -> Value {
+    match op["op"].as_str().expect("op name") {
+        "feed" => json!(filter.feed(op["text"].as_str().expect("feed text"))),
+        "finish" => json!(filter.finish()),
+        "take_recovery_candidate" => json!(filter.take_recovery_candidate()),
+        "recovery_candidate_is_payload" => json!(filter.recovery_candidate_is_payload()),
+        "take_completed_envelopes" => json!(filter.take_completed_envelopes()),
+        "take_ordered_segments" => Value::Array(
+            filter
+                .take_ordered_segments()
+                .iter()
+                .map(|s| json!([s.kind.as_str(), s.text]))
+                .collect(),
+        ),
+        "completed_envelope_overflowed" => json!(filter.completed_envelope_overflowed()),
+        "envelope_open" => json!(filter.envelope_open()),
+        "call_markup_seen" => json!(filter.call_markup_seen()),
+        other => panic!("unknown op {other}"),
+    }
+}
+
+fn replay_sessions(rel: &str, expected_len: usize) {
+    let sessions = read_jsonl(rel);
+    assert_eq!(sessions.len(), expected_len, "{rel} record count");
+    let mut failures = Vec::new();
+    for (n, session) in sessions.iter().enumerate() {
+        let replay = Arc::new(Replay::new(&Value::Null, &session["k2"]));
+        let mut filter = build(session, Arc::clone(&replay));
+        for (k, op) in session["ops"].as_array().expect("ops").iter().enumerate() {
+            replay.restart();
+            let got = run_op(&mut filter, op);
+            if got != op["out"] {
+                failures.push(format!(
+                    "{rel}#{n} op {k} {}: expected {} got {got}",
+                    op["op"], op["out"]
+                ));
+                break;
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} sessions differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(10)].join("\n")
+    );
+}
+
+#[test]
+fn session_goldens() {
+    replay_sessions("stream_filter/sessions.jsonl", 305);
+}
+
+#[test]
+fn chunking_goldens() {
+    replay_sessions("stream_filter/chunkings.jsonl", 2079);
+}
+
+fn filter(start: &str, end: &str) -> ToolCallStreamFilter {
+    let tok = TokenizerProfile {
+        tool_call_start: Some(start.to_string()),
+        tool_call_end: Some(end.to_string()),
+        ..TokenizerProfile::default()
+    };
+    let options = FilterOptions {
+        tool_names: BTreeSet::new(),
+        consume_dsml_separator: true,
+        capture_ordered_segments: false,
+    };
+    ToolCallStreamFilter::new(Some(&tok), options, Arc::new(NoExternalParsers))
+}
+
+#[test]
+fn dsml_marker_split_inside_a_multibyte_char() {
+    let mut f = filter(
+        "<\u{ff5c}DSML\u{ff5c}tool_calls>",
+        "</\u{ff5c}DSML\u{ff5c}tool_calls>",
+    );
+    let chunks = [
+        "\u{7b54}\u{6848}\u{662f}",
+        "<\u{ff5c}DS",
+        "ML\u{ff5c}tool_calls>",
+        "<\u{ff5c}DSML\u{ff5c}invoke name=\"f\">",
+        "</\u{ff5c}DSML\u{ff5c}invoke>",
+        "</\u{ff5c}DSML\u{ff5c}tool_calls>",
+        "\u{5b8c}",
+    ];
+    let out: Vec<String> = chunks.iter().map(|c| f.feed(c)).collect();
+    assert_eq!(
+        out,
+        ["\u{7b54}\u{6848}\u{662f}", "", "", "", "", "", "\u{5b8c}"]
+    );
+    assert_eq!(f.finish(), "");
+}
+
+#[test]
+fn cjk_prose_before_a_partial_marker() {
+    let mut f = filter("<tool_call>", "</tool_call>");
+    assert_eq!(
+        f.feed("\u{4e2d}\u{6587}\u{8bf4}\u{660e}<tool_"),
+        "\u{4e2d}\u{6587}\u{8bf4}\u{660e}"
+    );
+    assert_eq!(
+        f.feed("call>{\"name\": \"f\", \"arguments\": {}}</tool_call>\u{540e}"),
+        "\u{540e}"
+    );
+    assert_eq!(f.finish(), "");
+}
+
+#[test]
+fn long_unterminated_envelope_is_linear() {
+    let mut f = filter("<tool_call>", "</tool_call>");
+    assert_eq!(f.feed("<tool_call>"), "");
+    assert_eq!(f.feed("{\"a\": \""), "");
+    let chunk = "x".repeat(64);
+    for _ in 0..3999 {
+        assert_eq!(f.feed(&chunk), "");
+    }
+    assert_eq!(f.finish(), "");
+    assert!(!f.envelope_open());
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_stream_filter`
+Expected: compile error, `unresolved import omlx_parse::stream_filter`.
+
+- [ ] **Step 2: Implement** `stream_filter` to the interface and semantics above and add `pub mod stream_filter;` to `src/lib.rs`.
+
+- [ ] **Step 3: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_stream_filter`
+Expected: `test result: ok. 5 passed` (`session_goldens` replays 305 sessions, `chunking_goldens` 2,079 random chunkings).
+
+- [ ] **Step 4: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 5: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src native/crates/omlx-parse/tests/golden_stream_filter.rs
+git commit -F - <<'MSG'
+feat: port ToolCallStreamFilter to omlx-parse
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 10: Public parse entry points
+
+**Model:** opus
+**Chain:** protocol-units
+**Depends on:** 4, 5, 6, 7, 8, 9
+
+**Files:**
+- Modify: `native/crates/omlx-parse/Cargo.toml` (add `jsonschema.workspace = true` under `[dependencies]`, keeping the list alphabetical)
+- Modify: `native/crates/omlx-parse/src/tools/mod.rs` (add `pub mod parse;` after `pub mod gemma4;`)
+- Create: `native/crates/omlx-parse/src/tools/parse.rs`
+- Create: `native/crates/omlx-parse/tests/golden_parse.rs`
+- Modify: `native/crates/omlx-parse/INVENTORY.md` (one line under "Accepted divergences")
+
+**Interfaces:**
+- Consumes: everything earlier tasks produced, in particular Task 4 `thinking::{extract_thinking, ExtractOptions, leading_thinking_only, ThinkingTokenizer}`, Task 5 `tools::{TokenizerProfile, ToolCall, ParseResult, ToolCallExtraction, ExternalParsers, extract_tool_names, opens_call, is_mimo_tool_template}`, `tools::coerce::{build_tool_call, coerce_param_value, tool_param_properties, is_container_type, matches_union_type}`, Task 6 `tools::spans::*`, Task 7 `tools::dialects::*`, Task 8 `tools::gemma4::{parse_gemma4_tool_call_fallback, remap_tool_call_names, parse_k2_tool_calls}`, Task 9 `stream_filter::{ToolCallStreamFilter, FilterOptions}` with `find_start_envelope`; `tests/common::tools::{Replay, calls_to_wire, profile, text_and_calls, tools_arg}`.
+- Produces (`omlx_parse::tools::parse`):
+
+```rust
+pub fn parse_tool_calls(text: &str, tokenizer: Option<&TokenizerProfile>, tools: Option<&PyValue>,
+    external: &dyn ExternalParsers, parse_errors: Option<&mut Vec<String>>) -> ParseResult;                       // line 2030
+pub fn sanitize_tool_call_markup(text: &str, tokenizer: Option<&TokenizerProfile>, tools: Option<&PyValue>) -> String; // line 2355
+pub fn parse_qwen_tool_calls(text: &str, tokenizer: Option<&TokenizerProfile>, tools: Option<&PyValue>, finish_reason: &str,
+    external: &dyn ExternalParsers) -> (String, Option<Vec<ToolCall>>, Vec<String>);                              // line 2396
+pub fn extract_tool_calls_with_thinking(thinking_content: &str, regular_content: &str, tokenizer: Option<&TokenizerProfile>,
+    tools: Option<&PyValue>, finish_reason: Option<&str>, external: &dyn ExternalParsers) -> ToolCallExtraction;  // line 2516
+pub fn parse_tool_calls_with_thinking_fallback(thinking_content: &str, regular_content: &str, tokenizer: Option<&TokenizerProfile>,
+    tools: Option<&PyValue>, external: &dyn ExternalParsers) -> ParseResult;                                      // line 2656
+```
+
+**Semantics:** port `omlx/api/tool_calling.py` lines 2030-2688 (`_parse_tool_calls_impl` becomes a private function).
+- `tokenizer.tool_parser(text, tools)` is `external.native(text, tools)`; the parser's `__module__` is `tokenizer.tool_parser.module`. The goldens replay the recorded transcripts, so the order and the exact text of every native and K2 call must match Python's (the replay panics with "external call N text matches the transcript" otherwise).
+- `leading_thinking_only(tokenizer)` reads only `think_start` and `name_or_path` (`extract_thinking(text, leading_only=True)` takes no tokenizer): implement `ThinkingTokenizer` for `TokenizerProfile` in `parse.rs` (`attr` answers those two fields, every other method returns `None`) and pass `tokenizer.map(|t| t as &dyn ThinkingTokenizer)`.
+- The three places Python builds a `ToolCallStreamFilter` (line 2098 in `_parse_tool_calls_impl`, used only for `find_start_envelope`; line 2368 in `sanitize_tool_call_markup`, `consume_dsml_separator: false`; line 2575 in the DSML branch of `extract_tool_calls_with_thinking`) build `ToolCallStreamFilter::new(tokenizer, FilterOptions { tool_names: extract_tool_names(tools), .. }, Arc::new(NoExternalParsers))` with the flags Python passes. The filter needs an `Arc<dyn ExternalParsers + Send + Sync>` and these functions hold only `&dyn ExternalParsers`, so it cannot borrow theirs. The only filter path that calls an external parser is `finish()` with a pending `<ifm|tool_calls>` envelope (Python line 3823), which needs a K2 tokenizer feeding K2 markup through `sanitize_tool_call_markup`; no golden covers it (every `sanitize_tool_call_markup` and `extract_tool_calls_with_thinking` record has an empty `k2` transcript). There `NoExternalParsers` makes `parse_k2_tool_calls` return the raw text, where Python strips the envelope. Add this to the "Accepted divergences" list in `INVENTORY.md` (one line, naming `sanitize_tool_call_markup` with a K2 tokenizer) and do not change the Task 9 constructor.
+- `parse_qwen_tool_calls` validates recovered calls with jsonschema (line 2486-2499): convert the schema and the decoded arguments to `serde_json::Value` (a `PyValue` with a non-finite float or a non-string key does not convert; treat that as a validation failure), build `jsonschema::validator_for(&schema)` (an error is Python's `SchemaError`) and require `is_valid(&instance)` (Python's `ValidationError`). Check the API with Context7 (`/stranger6667/jsonschema`) before writing it.
+- `ToolCall.id` is not produced; `parse_errors` strings are copied verbatim from Python (`"malformed"`, ...).
+
+- [ ] **Step 1: Write the failing tests.** Add `pub mod parse;` to `native/crates/omlx-parse/src/tools/mod.rs` after `pub mod gemma4;`. Create `native/crates/omlx-parse/tests/golden_parse.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::tools::{Replay, calls_to_wire, profile, text_and_calls, tools_arg};
+use common::{arg, arg_str, check_records};
+use omlx_parse::tools::parse::{
+    extract_tool_calls_with_thinking, parse_qwen_tool_calls, parse_tool_calls,
+    parse_tool_calls_with_thinking_fallback, sanitize_tool_call_markup,
+};
+use serde_json::{Value, json};
+
+fn replay(rec: &Value) -> Replay {
+    Replay::new(&rec["native"], &rec["k2"])
+}
+
+#[test]
+fn parse_tool_calls_goldens() {
+    check_records("tool_calls/parse_tool_calls.jsonl", 714, |rec| {
+        let tok = profile(arg(rec, "tokenizer"));
+        let tools = tools_arg(rec);
+        let result = parse_tool_calls(
+            arg_str(rec, "text"),
+            tok.as_ref(),
+            tools.as_ref(),
+            &replay(rec),
+            None,
+        );
+        Ok(text_and_calls(&result))
+    });
+}
+
+#[test]
+fn parse_qwen_tool_calls_goldens() {
+    check_records("tool_calls/parse_qwen_tool_calls.jsonl", 7, |rec| {
+        let tok = profile(arg(rec, "tokenizer"));
+        let tools = tools_arg(rec);
+        let (text, calls, errors) = parse_qwen_tool_calls(
+            arg_str(rec, "text"),
+            tok.as_ref(),
+            tools.as_ref(),
+            arg_str(rec, "finish_reason"),
+            &replay(rec),
+        );
+        Ok(json!({"$tuple": [text, calls_to_wire(&calls), {"$tuple": errors}]}))
+    });
+}
+
+#[test]
+fn extract_tool_calls_with_thinking_goldens() {
+    check_records(
+        "tool_calls/extract_tool_calls_with_thinking.jsonl",
+        43,
+        |rec| {
+            let tok = profile(arg(rec, "tokenizer"));
+            let tools = tools_arg(rec);
+            let out = extract_tool_calls_with_thinking(
+                arg_str(rec, "thinking_content"),
+                arg_str(rec, "regular_content"),
+                tok.as_ref(),
+                tools.as_ref(),
+                arg(rec, "finish_reason").as_str(),
+                &replay(rec),
+            );
+            Ok(json!({
+                "cleaned_text": out.cleaned_text,
+                "tool_calls": calls_to_wire(&out.tool_calls),
+                "cleaned_thinking": out.cleaned_thinking,
+                "tool_calls_from_thinking": out.tool_calls_from_thinking,
+                "parse_errors": out.parse_errors,
+            }))
+        },
+    );
+}
+
+#[test]
+fn parse_tool_calls_with_thinking_fallback_goldens() {
+    check_records(
+        "tool_calls/parse_tool_calls_with_thinking_fallback.jsonl",
+        6,
+        |rec| {
+            let tok = profile(arg(rec, "tokenizer"));
+            let tools = tools_arg(rec);
+            Ok(text_and_calls(&parse_tool_calls_with_thinking_fallback(
+                arg_str(rec, "thinking_content"),
+                arg_str(rec, "regular_content"),
+                tok.as_ref(),
+                tools.as_ref(),
+                &replay(rec),
+            )))
+        },
+    );
+}
+
+#[test]
+fn sanitize_tool_call_markup_goldens() {
+    check_records("tool_calls/sanitize_tool_call_markup.jsonl", 1, |rec| {
+        let tok = profile(arg(rec, "tokenizer"));
+        let tools = tools_arg(rec);
+        Ok(json!(sanitize_tool_call_markup(
+            arg_str(rec, "text"),
+            tok.as_ref(),
+            tools.as_ref()
+        )))
+    });
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_parse`
+Expected: compile error, `file not found for module parse`.
+
+- [ ] **Step 2: Add the dependency.** In `native/crates/omlx-parse/Cargo.toml` add `jsonschema.workspace = true` between `indexmap.workspace = true` and `memchr.workspace = true`.
+
+- [ ] **Step 3: Implement `native/crates/omlx-parse/src/tools/parse.rs`** to the interface and semantics above.
+
+- [ ] **Step 4: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse`
+Expected: every test binary passes: `golden_parse` 5, `golden_stream_filter` 5, `golden_gemma4` 3, `golden_dialects` 6, `golden_spans` 7, `golden_coerce` 5, `golden_thinking` 9, `py_expr` 4, `py_core` 9, `golden_wire` 1.
+
+- [ ] **Step 5: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 6: Commit.**
+
+```bash
+git add native/crates/omlx-parse/Cargo.toml native/crates/omlx-parse/INVENTORY.md native/crates/omlx-parse/src/tools native/crates/omlx-parse/tests/golden_parse.rs
+git commit -F - <<'MSG'
+feat: port parse_tool_calls and the thinking-aware entry points
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 11: Exit check (E8)
+
+**Model:** sonnet
+**Chain:** exit
+**Depends on:** 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+
+**Files:**
+- Create: `.superpowers/sdd/protocol-units/exit-e8.md` (git-excluded workspace note; nothing in the repo changes, nothing is committed)
+
+**Purpose:** run the exit criterion of `.superpowers/tracks.md`, Track D, on the merged branch: "E8 (every golden case equal with exact values; for the streaming units, at least 2,000 random chunkings per input corpus recorded from Python produce identical segment sequences in Rust)". This task writes no code. If a step fails, stop and report the failing command and its output; do not edit sources to make it pass.
+
+- [ ] **Step 1: Confirm the goldens are unchanged and reproducible.** From the repo root, with the venv active:
+
+Run: `git status --porcelain tests/conformance/goldens/unit native/crates/omlx-parse && wc -l tests/conformance/goldens/unit/*/*.jsonl | tail -1`
+Expected: no `git status` lines, then `5509 total`.
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/conformance/test_extract_tool_calls.py tests/conformance/test_extract_thinking.py tests/conformance/test_extract_stream_filter.py`
+Expected: `5 passed` (about 45 s). This re-runs the three extractors into a temporary directory and compares byte for byte with the committed goldens, and checks that each streaming corpus holds at least 2,000 chunkings.
+
+- [ ] **Step 2: Every golden case equal.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse 2>&1 | grep -E '^(test result|     Running|error)'`
+Expected: every `test result:` line reads `ok` with `0 failed`; the per-binary counts are `golden_coerce` 5, `golden_dialects` 6, `golden_gemma4` 3, `golden_parse` 5, `golden_spans` 7, `golden_stream_filter` 5, `golden_thinking` 9, `golden_wire` 1, `py_core` 9, `py_expr` 4 (plus the crate's unit and doc tests, if any, also `ok`).
+
+- [ ] **Step 3: The chunking counts.** The two replay tests assert the exact number of chunkings they replayed, so Step 2 passing already proves them; confirm the numbers from the goldens:
+
+Run: `wc -l tests/conformance/goldens/unit/stream_filter/chunkings.jsonl tests/conformance/goldens/unit/thinking/parser_chunkings.jsonl`
+Expected: `2079` and `2016` lines, both at least 2,000.
+
+- [ ] **Step 4: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+Run: `ruff check tests/conformance/extract/ tests/conformance/test_extract_*.py && ruff format --check tests/conformance/extract/ tests/conformance/test_extract_*.py`
+Expected: `All checks passed!` and `6 files already formatted` (ignore the `pyproject.toml` deprecation warning). If sibling tracks have added files under `tests/conformance/extract/`, the formatted-file count is larger; what matters is no file listed as needing reformatting.
+
+- [ ] **Step 5: Record the result.** Write `.superpowers/sdd/protocol-units/exit-e8.md` with the date, the HEAD commit (`git rev-parse HEAD`), and for each step the command and its pass/fail line. Do not `git add` it (`.superpowers/` is excluded). Report "E8 met" only if Steps 1 to 4 all passed.
 

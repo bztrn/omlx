@@ -6133,7 +6133,7 @@ if __name__ == "__main__":
 - [ ] **Step 4: Generate the OpenAPI snapshot**
 
 Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m tests.conformance.recorder > tests/conformance/goldens/http/openapi.json 2>/dev/null && python -c "import json; d = json.load(open('tests/conformance/goldens/http/openapi.json')); print(len(d['paths']), d['info']['version'])" && sha256sum tests/conformance/goldens/http/openapi.json`
-Expected: `142 0` and `9392446efec7d707c4ca2d19d1fe79b4b61a6ad644e6249aba61b286926db86b  tests/conformance/goldens/http/openapi.json` (12,696 lines). A different digest means the Python routes differ from `eb928ec`; then report the digest and the path count in the task report instead of editing any route. Run the command a second time and check with `git diff --stat` that the file did not change.
+Expected: `142 0` and `9392446efec7d707c4ca2d19d1fe79b4b61a6ad644e6249aba61b286926db86b  tests/conformance/goldens/http/openapi.json` (12,696 lines). A different digest means the Python routes differ from `eb928ec`; then report the digest and the path count in the task report instead of editing any route. Then run `python -m tests.conformance.recorder 2>/dev/null | cmp - tests/conformance/goldens/http/openapi.json`; expected: no output (the snapshot is deterministic).
 
 - [ ] **Step 5: Build `omlx-conform` and run the tests to verify they pass**
 
@@ -6159,3 +6159,1510 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
 EOF
 ```
+
+### Task 8: `ewp_host.py` around the unchanged `EnginePool`
+
+**Model:** opus
+**Chain:** contracts
+**Depends on:** 5, 6, 7
+
+**Files:**
+- Create: `omlx/worker/ewp_host.py`
+- Test: `tests/test_ewp_host.py`
+
+**Interfaces:**
+- Consumes: Task 6 `tests.conformance.tiny_model.{MODEL_ID, build_tiny_model}`; Task 7 `tests.conformance.recorder.{REPO_ROOT, serve_on_uds}`; Task 5 `omlx-conform ewp --uds <socket> --model <id>`; from the unchanged Python code: `EnginePool.get_entry(model_id)` (entry with `engine` and `in_use`), `await EnginePool.get_engine(model_id, _lease=True)`, `await EnginePool.release_engine(model_id)`, `EnginePool.get_status()` (`models` rows with `id`, `loaded`, `is_loading`, `pinned`, `estimated_size`, `actual_size`, `resident_estimated_size`; `current_model_memory`), `await EnginePool.request_unload(model_id, reason=..., abort_active=...)`, engine `stream_chat(messages, tools=..., **sampling)` / `stream_generate(prompt, **sampling)` (async iterators of `GenerationOutput`), `prepare_chat_prompt(messages, tools, chat_template_kwargs=...) -> (prompt, token_ids)`, `active_request_count()`, `EmbeddingEngine.embed(texts)`, `RerankerEngine.rerank(query, documents, top_n=...)`, `BaseNonStreamingEngine`, and the exceptions in `omlx/exceptions.py`; test doubles `MockEmbeddingEngineImpl` and `MockRerankerEngineImpl` from `tests/integration/test_server_endpoints.py`.
+- Produces: `omlx.worker.ewp_host.create_ewp_router(get_pool: Callable[[], EnginePool], keepalive_seconds: float = 10.0) -> fastapi.APIRouter` with prefix `/_engine/v1` and `include_in_schema=False` (EWP never appears in the public OpenAPI document); constants `EWP_VERSION = 1`, `EWP_PREFIX`, `CAPABILITIES`. Track F mounts this router in worker mode; nothing mounts it in this track.
+
+Behaviour (spec `docs/ewp/ewp-v1.md`, Task 1):
+- `hello`: `host: "python"`, `pid: os.getpid()`, `mlx: mx.__version__`, `families: ["*"]`, the six capabilities.
+- `POST /generations`: the body is validated with pydantic models that mirror the schema (400 `invalid_request` with `<field.path>: <pydantic message>`); a live id is 409 `duplicate_generation`. The stream yields `queued`; `loading` when the pool entry exists without an engine; then it leases the engine with `get_engine(model, _lease=True)` and releases it exactly once in a shielded `finally` (`anyio.CancelScope(shield=True)`), also when the client disconnects or the stream is cancelled before its first byte. Each `GenerationOutput` becomes one `out` (`finish_reason` only on the finished one, `tool_calls` passed through). While the engine is silent for `keepalive_seconds`, the host writes `: ka`. `DELETE` sets the generation's abort event; the stream then ends with `out` `finish_reason: "abort"`, empty text and the last usage. An engine stream that ends without a finished output gives `error` `internal` `engine stream ended early`. Exceptions map to codes: `ModelNotFoundError` -> `model_not_found` (404), `ModelTooLargeError`/`InsufficientMemoryError` -> `insufficient_memory` (507), `ModelUnavailableError`/`ModelLoadingError`/`ModelBusyError` -> `model_unavailable` (409), `PrefillMemoryExceededError` -> `prefill_memory_exceeded` (400), `SchedulerQueueFullError` -> `queue_full` (503), `RequestAbortedError` -> `aborted` (409), `InvalidRequestError` -> `invalid_request` (400), anything else `internal` (500); inside a stream they arrive as `error` events. An embedding or rerank model in a generation ends with `error` `invalid_request` `Model '<id>' is not a generation model`. The id is not passed to the engine: the engine chooses its own request id, so a client can reuse an EWP id while the engine still tears down an aborted run.
+- `prepare`, `memory`, `models/{id}/evict`, `embeddings`, `rerank` map onto the pool calls above with the shapes of the schema; `config/apply` is 501 `unsupported`.
+
+The tests run the router on a FastAPI app served by `serve_on_uds`: a `StubPool` with scripted stub engines for the protocol details, and a `tiny_host` fixture with the real `EnginePool` on the tiny model that also mounts the unchanged `omlx.server.app` at `/` on the same socket. `test_ewp_text_equals_the_public_chat_stream` is E7's text equality: the EWP text of a greedy 16-token generation equals the content reassembled from `/v1/chat/completions` with the same request, with equal finish reason and usage (6 prompt tokens, 16 completion tokens). `test_conformance_suite_passes_on_the_python_host` runs `omlx-conform ewp` against it and expects 12 passed, 2 skipped (no embedding or rerank model is loaded with the tiny model); it skips only when `native/target/debug/omlx-conform` is missing, so Step 4 builds it first.
+
+- [ ] **Step 1: Write the failing tests**
+
+`tests/test_ewp_host.py`:
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the EWP v1 host router."""
+
+import asyncio
+import json
+import os
+import subprocess
+import tempfile
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import httpx
+import mlx.core as mx
+import pytest
+from fastapi import FastAPI
+
+import omlx.server as server
+from omlx.engine.base import GenerationOutput
+from omlx.engine_pool import EnginePool
+from omlx.exceptions import (
+    ModelLoadingError,
+    ModelNotFoundError,
+    ModelTooLargeError,
+    SchedulerQueueFullError,
+)
+from omlx.worker.ewp_host import create_ewp_router
+from tests.conformance.recorder import REPO_ROOT, serve_on_uds
+from tests.conformance.tiny_model import MODEL_ID, build_tiny_model
+from tests.integration.test_server_endpoints import (
+    MockEmbeddingEngineImpl,
+    MockRerankerEngineImpl,
+)
+
+CONFORM = REPO_ROOT / "native" / "target" / "debug" / "omlx-conform"
+PREFIX = "/_engine/v1"
+CHAT = {"type": "chat", "messages": [{"role": "user", "content": "hello world"}]}
+
+
+def out(new_text: str, completion_tokens: int, finished: bool = False, **extra):
+    return GenerationOutput(
+        text="",
+        new_text=new_text,
+        prompt_tokens=3,
+        completion_tokens=completion_tokens,
+        finished=finished,
+        finish_reason="length" if finished else None,
+        **extra,
+    )
+
+
+class Gate:
+    """A point where the stub engine waits until the test opens it."""
+
+    def __init__(self) -> None:
+        self.reached = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._open: asyncio.Event | None = None
+
+    async def wait(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._open = asyncio.Event()
+        self.reached.set()
+        await self._open.wait()
+
+    def open(self) -> None:
+        assert self.reached.wait(10)
+        self._loop.call_soon_threadsafe(self._open.set)
+
+
+class StubEngine:
+    """A generation engine that replays a script of outputs, gates and errors."""
+
+    def __init__(self, script: list) -> None:
+        self.script = script
+        self.calls: list[tuple] = []
+        self.active = 0
+        self.closed = threading.Event()
+
+    def active_request_count(self) -> int:
+        return self.active
+
+    async def _run(self):
+        self.active += 1
+        try:
+            for step in self.script:
+                if isinstance(step, Gate):
+                    await step.wait()
+                elif isinstance(step, Exception):
+                    raise step
+                else:
+                    yield step
+        finally:
+            self.active -= 1
+            self.closed.set()
+
+    def stream_chat(self, messages, tools=None, **kwargs):
+        self.calls.append(("chat", messages, tools, kwargs))
+        return self._run()
+
+    def stream_generate(self, prompt, **kwargs):
+        self.calls.append(("completion", prompt, kwargs))
+        return self._run()
+
+    def prepare_chat_prompt(self, messages, tools=None, chat_template_kwargs=None):
+        self.calls.append(("prepare", messages, tools, chat_template_kwargs))
+        return "<prompt>", [5, 6, 7]
+
+
+class StubEntry:
+    def __init__(self) -> None:
+        self.engine = None
+        self.in_use = 0
+
+
+class StubPool:
+    """The part of EnginePool the host uses, backed by given engines."""
+
+    def __init__(self, engines: dict) -> None:
+        self.engines = engines
+        self.entries = {model_id: StubEntry() for model_id in engines}
+        self.load_error: Exception | None = None
+        self.unload_result: bool | Exception = True
+        self.unloads: list[tuple] = []
+
+    def get_entry(self, model_id):
+        return self.entries.get(model_id)
+
+    async def get_engine(self, model_id, _lease=False):
+        entry = self.entries.get(model_id)
+        if entry is None:
+            raise ModelNotFoundError(model_id, sorted(self.entries))
+        if self.load_error is not None:
+            raise self.load_error
+        entry.engine = self.engines[model_id]
+        entry.in_use += int(_lease)
+        return entry.engine
+
+    async def release_engine(self, model_id) -> None:
+        self.entries[model_id].in_use -= 1
+
+    def get_status(self):
+        return {
+            "current_model_memory": sum(
+                700 for entry in self.entries.values() if entry.engine is not None
+            ),
+            "models": [
+                {
+                    "id": model_id,
+                    "loaded": entry.engine is not None,
+                    "is_loading": False,
+                    "estimated_size": 1000,
+                    "resident_estimated_size": 900,
+                    "actual_size": 700 if entry.engine is not None else None,
+                    "pinned": model_id == "llm",
+                }
+                for model_id, entry in self.entries.items()
+            ],
+        }
+
+    async def request_unload(self, model_id, *, reason, abort_active):
+        self.unloads.append((model_id, reason, abort_active))
+        if isinstance(self.unload_result, Exception):
+            raise self.unload_result
+        if self.unload_result:
+            self.entries[model_id].engine = None
+        return self.unload_result
+
+
+@pytest.fixture
+def socket_dir() -> Iterator[Path]:
+    # AF_UNIX paths are limited to about 100 bytes; pytest's tmp_path can exceed that.
+    with tempfile.TemporaryDirectory(prefix="ewp", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+class Host:
+    def __init__(self, pool, client: httpx.Client, socket: Path) -> None:
+        self.pool = pool
+        self.client = client
+        self.socket = socket
+
+    def generate(self, body: dict) -> httpx.Response:
+        return self.client.post(f"{PREFIX}/generations", json=body)
+
+    def events(self, body: dict) -> list[tuple[str, dict]]:
+        response = self.generate(body)
+        assert response.status_code == 200, response.text
+        return parse_events(response.text)
+
+
+def parse_events(text: str) -> list[tuple[str, dict]]:
+    events = []
+    for frame in text.split("\n\n"):
+        if frame.startswith("event: "):
+            name, data = frame.split("\n", 1)
+            events.append((name[len("event: ") :], json.loads(data[len("data: ") :])))
+    return events
+
+
+@pytest.fixture
+def host_for(socket_dir):
+    stack = []
+
+    def start(pool, keepalive_seconds: float = 10.0) -> Host:
+        app = FastAPI()
+        app.include_router(create_ewp_router(lambda: pool, keepalive_seconds))
+        socket = socket_dir / f"h{len(stack)}.sock"
+        serving = serve_on_uds(app, socket)
+        serving.__enter__()
+        client = httpx.Client(
+            transport=httpx.HTTPTransport(uds=str(socket)),
+            base_url="http://ewp",
+            timeout=30,
+        )
+        stack.append((client, serving))
+        return Host(pool, client, socket)
+
+    yield start
+    for client, serving in reversed(stack):
+        client.close()
+        serving.__exit__(None, None, None)
+
+
+def request(generation_id: str, model: str = "llm", **sampling) -> dict:
+    return {"id": generation_id, "model": model, "input": CHAT, "sampling": sampling}
+
+
+def test_hello(host_for):
+    host = host_for(StubPool({}))
+    response = host.client.get(f"{PREFIX}/hello")
+    assert response.status_code == 200
+    assert response.json() == {
+        "ewp": 1,
+        "host": "python",
+        "pid": os.getpid(),
+        "mlx": mx.__version__,
+        "families": ["*"],
+        "capabilities": [
+            "generations",
+            "prepare",
+            "memory",
+            "evict",
+            "embeddings",
+            "rerank",
+        ],
+    }
+
+
+def test_generation_stream_is_exact(host_for):
+    engine = StubEngine(
+        [
+            out("Hel", 1),
+            out("lo", 2, finished=True, cached_tokens=2, tool_calls=[{"name": "f"}]),
+        ]
+    )
+    host = host_for(StubPool({"llm": engine}))
+    body = request("g1", max_tokens=5, temperature=0)
+    body["input"] = {
+        **CHAT,
+        "tools": [{"type": "function"}],
+        "chat_template_kwargs": {"k": 1},
+    }
+    response = host.generate(body)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.text == (
+        'event: queued\ndata: {"id":"g1","model":"llm"}\n\n'
+        'event: loading\ndata: {"model":"llm"}\n\n'
+        'event: out\ndata: {"new_text":"Hel","finished":false,"finish_reason":null,'
+        '"prompt_tokens":3,"completion_tokens":1,"cached_tokens":0,"tool_calls":null}\n\n'
+        'event: out\ndata: {"new_text":"lo","finished":true,"finish_reason":"length",'
+        '"prompt_tokens":3,"completion_tokens":2,"cached_tokens":2,'
+        '"tool_calls":[{"name":"f"}]}\n\n'
+    )
+    assert engine.calls == [
+        (
+            "chat",
+            CHAT["messages"],
+            [{"type": "function"}],
+            {
+                "max_tokens": 5,
+                "temperature": 0.0,
+                "chat_template_kwargs": {"k": 1},
+            },
+        )
+    ]
+    assert host.pool.entries["llm"].in_use == 0
+
+    names = [name for name, _ in host.events(request("g2"))]
+    assert names == ["queued", "out", "out"]
+    assert engine.calls[1][3] == {}
+
+
+def test_completion_input_and_unknown_fields(host_for):
+    engine = StubEngine([out("x", 1, finished=True)])
+    host = host_for(StubPool({"llm": engine}))
+    body = {
+        "id": "g1",
+        "model": "llm",
+        "input": {"type": "completion", "prompt": "once", "later": True},
+        "sampling": {"stop": ["."], "seed": 7, "later": 1},
+        "later": {"a": 1},
+    }
+    events = host.events(body)
+    assert [name for name, _ in events] == ["queued", "loading", "out"]
+    assert engine.calls == [("completion", "once", {"stop": ["."], "seed": 7})]
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"{not json", ": Invalid JSON: key must be a string at line 1 column 2"),
+        (
+            json.dumps(request("has space")).encode(),
+            "id: String should match pattern '^[A-Za-z0-9._:-]{1,128}$'",
+        ),
+        (
+            json.dumps(
+                {**request("g"), "input": {"type": "chat", "messages": []}}
+            ).encode(),
+            "input.chat.messages: List should have at least 1 item after validation, not 0",
+        ),
+        (
+            json.dumps(request("g", max_tokens=0)).encode(),
+            "sampling.max_tokens: Input should be greater than or equal to 1",
+        ),
+        (
+            json.dumps({**request("g"), "input": {"type": "image"}}).encode(),
+            "input: Input tag 'image' found using 'type' does not match any of the "
+            "expected tags: 'chat', 'completion'",
+        ),
+    ],
+)
+def test_invalid_generation_requests(host_for, body, message):
+    host = host_for(StubPool({"llm": StubEngine([])}))
+    response = host.client.post(f"{PREFIX}/generations", content=body)
+    assert response.status_code == 400
+    assert response.json() == {"error": {"code": "invalid_request", "message": message}}
+    assert host.pool.entries["llm"].in_use == 0
+
+
+def test_duplicate_id_is_refused_while_live(host_for):
+    gate = Gate()
+    engine = StubEngine([gate, out("x", 1, finished=True)])
+    host = host_for(StubPool({"llm": engine}))
+    with host.client.stream(
+        "POST", f"{PREFIX}/generations", json=request("g1")
+    ) as live:
+        assert gate.reached.wait(10)
+        duplicate = host.generate(request("g1"))
+        assert duplicate.status_code == 409
+        assert duplicate.json() == {
+            "error": {
+                "code": "duplicate_generation",
+                "message": "generation 'g1' is still running",
+            }
+        }
+        gate.open()
+        live.read()
+    assert [name for name, _ in parse_events(live.text)] == ["queued", "loading", "out"]
+    engine.script = [out("y", 1, finished=True)]
+    assert [name for name, _ in host.events(request("g1"))] == ["queued", "out"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "code", "message"),
+    [
+        (
+            SchedulerQueueFullError(32, 32),
+            "queue_full",
+            "Scheduler waiting queue full: 32 >= 32",
+        ),
+        (RuntimeError("boom"), "internal", "boom"),
+    ],
+)
+def test_engine_failure_becomes_an_error_event(host_for, failure, code, message):
+    engine = StubEngine([out("a", 1), failure])
+    host = host_for(StubPool({"llm": engine}))
+    events = host.events(request("g1"))
+    assert [name for name, _ in events] == ["queued", "loading", "out", "error"]
+    assert events[-1][1] == {"code": code, "message": message}
+    assert host.pool.entries["llm"].in_use == 0
+
+
+def test_load_failure_and_unknown_model_become_error_events(host_for):
+    pool = StubPool({"llm": StubEngine([])})
+    host = host_for(pool)
+    events = host.events(request("g1", model="nope"))
+    assert events == [
+        ("queued", {"id": "g1", "model": "nope"}),
+        (
+            "error",
+            {
+                "code": "model_not_found",
+                "message": "Model 'nope' not found. Available models: llm",
+            },
+        ),
+    ]
+    pool.load_error = ModelTooLargeError("llm", 2048, 1024)
+    events = host.events(request("g2"))
+    assert events[-1][0] == "error"
+    assert events[-1][1]["code"] == "insufficient_memory"
+    assert events[-1][1]["message"] == str(pool.load_error)
+    assert pool.entries["llm"].in_use == 0
+
+
+def test_stream_that_ends_early_is_an_internal_error(host_for):
+    host = host_for(StubPool({"llm": StubEngine([out("a", 1)])}))
+    events = host.events(request("g1"))
+    assert events[-1] == (
+        "error",
+        {"code": "internal", "message": "engine stream ended early"},
+    )
+
+
+def test_non_generation_model_is_refused_in_the_stream(host_for):
+    host = host_for(StubPool({"embed": MockEmbeddingEngineImpl("embed")}))
+    events = host.events(request("g1", model="embed"))
+    assert events[-1] == (
+        "error",
+        {
+            "code": "invalid_request",
+            "message": "Model 'embed' is not a generation model",
+        },
+    )
+    assert host.pool.entries["embed"].in_use == 0
+
+
+def test_keepalive_comment_while_the_engine_is_silent(host_for):
+    gate = Gate()
+    engine = StubEngine([gate, out("x", 1, finished=True)])
+    host = host_for(StubPool({"llm": engine}), keepalive_seconds=0.01)
+    with host.client.stream(
+        "POST", f"{PREFIX}/generations", json=request("g1")
+    ) as live:
+        received = ""
+        for chunk in live.iter_text():
+            received += chunk
+            if ": ka\n\n" in received:
+                gate.open()
+    frames = received.split("\n\n")
+    assert frames[0].startswith("event: queued")
+    assert frames[1].startswith("event: loading")
+    assert frames[2] == ": ka"
+    assert frames[-2].startswith("event: out")
+    assert set(frames[2:-2]) == {": ka"}
+
+
+def test_delete_ends_a_blocked_generation_with_abort(host_for):
+    gate = Gate()
+    engine = StubEngine([out("a", 4, cached_tokens=1), gate])
+    host = host_for(StubPool({"llm": engine}))
+    assert host.client.delete(f"{PREFIX}/generations/never-started").status_code == 204
+    with host.client.stream(
+        "POST", f"{PREFIX}/generations", json=request("g1")
+    ) as live:
+        assert gate.reached.wait(10)
+        for _ in range(2):
+            deleted = host.client.delete(f"{PREFIX}/generations/g1")
+            assert (deleted.status_code, deleted.content) == (204, b"")
+        live.read()
+    events = parse_events(live.text)
+    assert [name for name, _ in events] == ["queued", "loading", "out", "out"]
+    assert events[-1][1] == {
+        "new_text": "",
+        "finished": True,
+        "finish_reason": "abort",
+        "prompt_tokens": 3,
+        "completion_tokens": 4,
+        "cached_tokens": 1,
+        "tool_calls": None,
+    }
+    assert engine.closed.wait(10)
+    assert (engine.active, host.pool.entries["llm"].in_use) == (0, 0)
+
+
+def test_dropped_connection_aborts_the_generation(host_for):
+    gate = Gate()
+    engine = StubEngine([out("a", 1), gate])
+    host = host_for(StubPool({"llm": engine}))
+    with host.client.stream("POST", f"{PREFIX}/generations", json=request("g1")):
+        assert gate.reached.wait(10)
+        assert host.pool.entries["llm"].in_use == 1
+    assert engine.closed.wait(10)
+    memory = host.client.get(f"{PREFIX}/memory").json()
+    assert (memory["models"][0]["leases"], memory["models"][0]["active"]) == (0, 0)
+    engine.script = [out("b", 1, finished=True)]
+    assert [name for name, _ in host.events(request("g1"))] == ["queued", "out"]
+
+
+async def test_disconnect_before_the_first_byte_frees_the_id():
+    pool = StubPool({"llm": StubEngine([out("a", 1, finished=True)])})
+    app = FastAPI()
+    app.include_router(create_ewp_router(lambda: pool))
+    body = json.dumps(request("g1")).encode()
+
+    async def call(messages: list[dict]) -> list[dict]:
+        sent = []
+
+        async def receive() -> dict:
+            return messages.pop(0) if messages else {"type": "http.disconnect"}
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": f"{PREFIX}/generations",
+            "raw_path": f"{PREFIX}/generations".encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("testclient", 50000),
+            "server": ("testserver", 80),
+        }
+        await app(scope, receive, send)
+        return sent
+
+    await call([{"type": "http.request", "body": body, "more_body": False}])
+    assert pool.entries["llm"].in_use == 0
+    again = await call(
+        [
+            {"type": "http.request", "body": body, "more_body": False},
+            {"type": "http.request", "body": b"", "more_body": False},
+        ]
+    )
+    assert again[0]["status"] == 200
+
+
+def test_prepare(host_for):
+    engine = StubEngine([])
+    pool = StubPool({"llm": engine, "embed": MockEmbeddingEngineImpl("embed")})
+    host = host_for(pool)
+    body = {"model": "llm", "input": {**CHAT, "chat_template_kwargs": {"k": 1}}}
+    response = host.client.post(f"{PREFIX}/prepare", json=body)
+    assert response.status_code == 200
+    assert response.json() == {
+        "prompt": "<prompt>",
+        "prompt_tokens": 3,
+        "token_ids": [5, 6, 7],
+    }
+    assert engine.calls == [("prepare", CHAT["messages"], None, {"k": 1})]
+    assert pool.entries["llm"].in_use == 0
+
+    unsupported = host.client.post(f"{PREFIX}/prepare", json={**body, "model": "embed"})
+    assert unsupported.status_code == 501
+    assert unsupported.json()["error"]["code"] == "unsupported"
+    assert pool.entries["embed"].in_use == 0
+
+    missing = host.client.post(f"{PREFIX}/prepare", json={**body, "model": "nope"})
+    assert (missing.status_code, missing.json()["error"]["code"]) == (
+        404,
+        "model_not_found",
+    )
+
+    completion = {"model": "llm", "input": {"type": "completion", "prompt": "x"}}
+    refused = host.client.post(f"{PREFIX}/prepare", json=completion)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (
+        400,
+        "invalid_request",
+    )
+
+
+def test_memory(host_for):
+    engine = StubEngine([])
+    pool = StubPool({"llm": engine, "other": StubEngine([])})
+    pool.entries["llm"].engine = engine
+    pool.entries["llm"].in_use = 2
+    engine.active = 1
+    host = host_for(pool)
+    response = host.client.get(f"{PREFIX}/memory")
+    assert response.status_code == 200
+    assert response.json() == {
+        "resident_bytes": 700,
+        "reserved_bytes": 0,
+        "models": [
+            {
+                "id": "llm",
+                "loaded": True,
+                "loading": False,
+                "pinned": True,
+                "estimated_bytes": 1000,
+                "resident_bytes": 700,
+                "leases": 2,
+                "active": 1,
+            },
+            {
+                "id": "other",
+                "loaded": False,
+                "loading": False,
+                "pinned": False,
+                "estimated_bytes": 1000,
+                "resident_bytes": 0,
+                "leases": 0,
+                "active": 0,
+            },
+        ],
+    }
+
+
+def test_evict(host_for):
+    pool = StubPool({"llm": StubEngine([])})
+    host = host_for(pool)
+    response = host.client.post(f"{PREFIX}/models/llm/evict")
+    assert (response.status_code, response.json()) == (
+        200,
+        {"id": "llm", "evicted": True},
+    )
+    pool.unload_result = False
+    response = host.client.post(
+        f"{PREFIX}/models/llm/evict", json={"abort_active": True}
+    )
+    assert (response.status_code, response.json()) == (
+        200,
+        {"id": "llm", "evicted": False},
+    )
+    assert pool.unloads == [("llm", "ewp evict", False), ("llm", "ewp evict", True)]
+
+    pool.unload_result = ModelLoadingError("llm")
+    response = host.client.post(f"{PREFIX}/models/llm/evict")
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {
+            "code": "model_unavailable",
+            "message": "Model 'llm' is already being loaded",
+        }
+    }
+    missing = host.client.post(f"{PREFIX}/models/nope/evict")
+    assert missing.status_code == 404
+    assert missing.json() == {
+        "error": {"code": "model_not_found", "message": "Model 'nope' not found"}
+    }
+
+
+def test_embeddings_and_rerank(host_for):
+    pool = StubPool(
+        {
+            "embed": MockEmbeddingEngineImpl("embed"),
+            "rank": MockRerankerEngineImpl("rank"),
+        }
+    )
+    host = host_for(pool)
+    embedded = host.client.post(
+        f"{PREFIX}/embeddings", json={"model": "embed", "input": ["a", "b"]}
+    )
+    assert embedded.status_code == 200
+    assert embedded.json() == {
+        "embeddings": [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]],
+        "total_tokens": 10,
+        "dimensions": 3,
+    }
+    ranked = host.client.post(
+        f"{PREFIX}/rerank",
+        json={"model": "rank", "query": "q", "documents": ["a", "b", "c"], "top_n": 2},
+    )
+    assert ranked.status_code == 200
+    assert ranked.json() == {
+        "scores": [0.9, 0.7, 0.5],
+        "indices": [0, 1],
+        "total_tokens": 60,
+    }
+    wrong = host.client.post(
+        f"{PREFIX}/embeddings", json={"model": "rank", "input": ["a"]}
+    )
+    assert wrong.status_code == 400
+    assert wrong.json() == {
+        "error": {
+            "code": "invalid_request",
+            "message": "Model 'rank' is not an embedding model",
+        }
+    }
+    wrong = host.client.post(
+        f"{PREFIX}/rerank", json={"model": "embed", "query": "q", "documents": ["a"]}
+    )
+    assert wrong.json()["error"]["message"] == "Model 'embed' is not a reranker model"
+    empty = host.client.post(
+        f"{PREFIX}/embeddings", json={"model": "embed", "input": []}
+    )
+    assert (empty.status_code, empty.json()["error"]["code"]) == (
+        400,
+        "invalid_request",
+    )
+    assert {entry.in_use for entry in pool.entries.values()} == {0}
+
+
+def test_config_apply_is_reserved_and_routes_stay_out_of_openapi(host_for):
+    host = host_for(StubPool({}))
+    response = host.client.post(f"{PREFIX}/config/apply", json={})
+    assert response.status_code == 501
+    assert response.json() == {
+        "error": {
+            "code": "unsupported",
+            "message": "config/apply is not implemented by this host",
+        }
+    }
+    app = FastAPI()
+    app.include_router(create_ewp_router(lambda: host.pool))
+    assert app.openapi()["paths"] == {}
+
+
+@pytest.fixture
+def tiny_host(socket_dir, monkeypatch):
+    """The real pool with the tiny model, serving EWP and the public API on one socket."""
+    build_tiny_model(socket_dir / "models")
+    pool = EnginePool()
+    pool.discover_models([str(socket_dir / "models")])
+    monkeypatch.setattr(server._server_state, "engine_pool", pool)
+    monkeypatch.setattr(server._server_state, "default_model", MODEL_ID)
+    app = FastAPI()
+    app.include_router(create_ewp_router(lambda: pool))
+
+    @app.post("/_test/shutdown")
+    async def shutdown() -> None:
+        await pool.shutdown()
+
+    app.mount("/", server.app)
+    socket = socket_dir / "tiny.sock"
+    with (
+        serve_on_uds(app, socket),
+        httpx.Client(
+            transport=httpx.HTTPTransport(uds=str(socket)),
+            base_url="http://testserver",
+            timeout=60,
+        ) as client,
+    ):
+        yield Host(pool, client, socket)
+        assert client.post("/_test/shutdown").status_code == 200
+
+
+def test_ewp_text_equals_the_public_chat_stream(tiny_host):
+    events = tiny_host.events(
+        request("g1", model=MODEL_ID, max_tokens=16, temperature=0)
+    )
+    assert [name for name, _ in events[:2]] == ["queued", "loading"]
+    outs = [data for name, data in events if name == "out"]
+    assert len(outs) == len(events) - 2
+    ewp_text = "".join(data["new_text"] for data in outs)
+    assert outs[-1]["finished"] is True
+    assert (outs[-1]["prompt_tokens"], outs[-1]["completion_tokens"]) == (6, 16)
+
+    response = tiny_host.client.post(
+        "/v1/chat/completions",
+        json={
+            "model": MODEL_ID,
+            "messages": CHAT["messages"],
+            "max_tokens": 16,
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
+    )
+    assert response.status_code == 200
+    chunks = [
+        json.loads(line[len("data: ") :])
+        for line in response.text.splitlines()
+        if line.startswith("data: {")
+    ]
+    chat_text = "".join(
+        choice["delta"].get("content") or ""
+        for chunk in chunks
+        for choice in chunk["choices"]
+    )
+    finish = [
+        choice["finish_reason"]
+        for chunk in chunks
+        for choice in chunk["choices"]
+        if choice.get("finish_reason")
+    ]
+    usage = [chunk["usage"] for chunk in chunks if chunk.get("usage")][-1]
+    assert ewp_text == chat_text
+    assert len(ewp_text.split()) == 16
+    assert finish == [outs[-1]["finish_reason"]]
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (6, 16)
+
+    prepared = tiny_host.client.post(
+        f"{PREFIX}/prepare", json={"model": MODEL_ID, "input": CHAT}
+    ).json()
+    assert prepared == {
+        "prompt": "<|bos|><|user|> hello world <|end|> <|assistant|>",
+        "prompt_tokens": 6,
+        "token_ids": [1, 5, 44, 45, 7, 6],
+    }
+
+
+def test_conformance_suite_passes_on_the_python_host(tiny_host):
+    if not CONFORM.exists():
+        pytest.skip(f"{CONFORM} is not built")
+    result = subprocess.run(
+        [str(CONFORM), "ewp", "--uds", str(tiny_host.socket), "--model", MODEL_ID],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.stdout.splitlines() == [
+        "ok hello",
+        "ok memory_shape",
+        "ok generation_greedy",
+        "ok generation_deterministic",
+        "ok completion_input",
+        "ok unknown_model",
+        "ok invalid_request",
+        "ok duplicate_id",
+        "ok delete_aborts",
+        "ok drop_aborts",
+        "ok prepare",
+        "ok evict",
+        "skip embeddings: no --embedding-model",
+        "skip rerank: no --rerank-model",
+        "ewp conformance: 12 passed, 2 skipped, 0 failed",
+    ]
+    assert result.returncode == 0
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 tests/test_ewp_host.py -q`
+Expected: FAIL at collection with `ModuleNotFoundError: No module named 'omlx.worker.ewp_host'`.
+
+- [ ] **Step 3: Implement the host**
+
+`omlx/worker/ewp_host.py`:
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+"""Engine Worker Protocol v1 host: an ASGI router around the engine pool."""
+
+import asyncio
+import json
+import os
+from collections.abc import AsyncIterator, Callable
+from typing import Annotated, Any, Literal
+
+import anyio
+import mlx.core as mx
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field, ValidationError
+from starlette.types import Receive, Scope, Send
+
+from ..engine.base import BaseNonStreamingEngine
+from ..engine.embedding import EmbeddingEngine
+from ..engine.reranker import RerankerEngine
+from ..engine_pool import EnginePool
+from ..exceptions import (
+    InsufficientMemoryError,
+    InvalidRequestError,
+    ModelBusyError,
+    ModelLoadingError,
+    ModelNotFoundError,
+    ModelTooLargeError,
+    ModelUnavailableError,
+    PrefillMemoryExceededError,
+    RequestAbortedError,
+    SchedulerQueueFullError,
+)
+
+EWP_VERSION = 1
+EWP_PREFIX = "/_engine/v1"
+CAPABILITIES = ["generations", "prepare", "memory", "evict", "embeddings", "rerank"]
+
+_ERROR_CODES: tuple[tuple[type[Exception], str, int], ...] = (
+    (ModelNotFoundError, "model_not_found", 404),
+    (ModelTooLargeError, "insufficient_memory", 507),
+    (InsufficientMemoryError, "insufficient_memory", 507),
+    (ModelUnavailableError, "model_unavailable", 409),
+    (ModelLoadingError, "model_unavailable", 409),
+    (ModelBusyError, "model_unavailable", 409),
+    (PrefillMemoryExceededError, "prefill_memory_exceeded", 400),
+    (SchedulerQueueFullError, "queue_full", 503),
+    (RequestAbortedError, "aborted", 409),
+    (InvalidRequestError, "invalid_request", 400),
+)
+
+_ID = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
+
+
+class _ChatInput(BaseModel):
+    type: Literal["chat"]
+    messages: list[dict[str, Any]] = Field(min_length=1)
+    tools: list[dict[str, Any]] | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
+
+
+class _CompletionInput(BaseModel):
+    type: Literal["completion"]
+    prompt: str
+
+
+class _Sampling(BaseModel):
+    max_tokens: int | None = Field(default=None, ge=1)
+    temperature: float | None = Field(default=None, ge=0)
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    repetition_penalty: float | None = None
+    presence_penalty: float | None = None
+    frequency_penalty: float | None = None
+    stop: list[str] | None = None
+    seed: int | None = None
+
+
+class _GenerationRequest(BaseModel):
+    id: _ID
+    model: str = Field(min_length=1)
+    input: Annotated[_ChatInput | _CompletionInput, Field(discriminator="type")]
+    sampling: _Sampling = _Sampling()
+
+
+class _PrepareRequest(BaseModel):
+    model: str = Field(min_length=1)
+    input: _ChatInput
+
+
+class _EvictRequest(BaseModel):
+    abort_active: bool = False
+
+
+class _EmbeddingsRequest(BaseModel):
+    model: str = Field(min_length=1)
+    input: list[str] = Field(min_length=1)
+
+
+class _RerankRequest(BaseModel):
+    model: str = Field(min_length=1)
+    query: str
+    documents: list[str] = Field(min_length=1)
+    top_n: int | None = Field(default=None, ge=1)
+
+
+def _error(code: str, message: str, status: int) -> JSONResponse:
+    return JSONResponse({"error": {"code": code, "message": message}}, status)
+
+
+def _classify(exc: Exception) -> tuple[str, int]:
+    for kind, code, status in _ERROR_CODES:
+        if isinstance(exc, kind):
+            return code, status
+    return "internal", 500
+
+
+def _exception_response(exc: Exception) -> JSONResponse:
+    code, status = _classify(exc)
+    return _error(code, str(exc), status)
+
+
+async def _parse(request: Request, model: type[BaseModel]) -> BaseModel | JSONResponse:
+    try:
+        return model.model_validate_json(await request.body() or b"{}")
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        where = ".".join(str(part) for part in first["loc"])
+        return _error("invalid_request", f"{where}: {first['msg']}", 400)
+
+
+def _sse(event: str, data: dict[str, Any]) -> bytes:
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event}\ndata: {payload}\n\n".encode()
+
+
+async def _next_output(stream: AsyncIterator[Any]) -> Any:
+    try:
+        return await stream.__anext__()
+    except StopAsyncIteration:
+        return None
+
+
+class _GenerationResponse(StreamingResponse):
+    """An event stream that reports its end, even when it never started."""
+
+    def __init__(self, content: AsyncIterator[bytes], on_close: Callable[[], object]):
+        super().__init__(
+            content,
+            media_type="text/event-stream",
+            headers={"cache-control": "no-cache"},
+        )
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
+def create_ewp_router(
+    get_pool: Callable[[], EnginePool], keepalive_seconds: float = 10.0
+) -> APIRouter:
+    """Return the EWP v1 routes served by the pool that ``get_pool`` returns."""
+    router = APIRouter(prefix=EWP_PREFIX, include_in_schema=False)
+    aborts: dict[str, asyncio.Event] = {}
+
+    @router.get("/hello")
+    async def hello() -> dict[str, Any]:
+        return {
+            "ewp": EWP_VERSION,
+            "host": "python",
+            "pid": os.getpid(),
+            "mlx": mx.__version__,
+            "families": ["*"],
+            "capabilities": CAPABILITIES,
+        }
+
+    async def events(
+        body: _GenerationRequest, abort: asyncio.Event
+    ) -> AsyncIterator[bytes]:
+        pool = get_pool()
+        stream: AsyncIterator[Any] | None = None
+        pending: asyncio.Task[Any] | None = None
+        abort_wait = asyncio.ensure_future(abort.wait())
+        leased = False
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+        try:
+            yield _sse("queued", {"id": body.id, "model": body.model})
+            entry = pool.get_entry(body.model)
+            if entry is not None and entry.engine is None:
+                yield _sse("loading", {"model": body.model})
+            engine = await pool.get_engine(body.model, _lease=True)
+            leased = True
+            if isinstance(engine, BaseNonStreamingEngine):
+                yield _sse(
+                    "error",
+                    {
+                        "code": "invalid_request",
+                        "message": f"Model '{body.model}' is not a generation model",
+                    },
+                )
+                return
+            # The engine picks its own request id: a client may reuse an EWP id
+            # while the engine still tears down the aborted run that carried it.
+            kwargs = body.sampling.model_dump(exclude_none=True)
+            if isinstance(body.input, _ChatInput):
+                if body.input.chat_template_kwargs is not None:
+                    kwargs["chat_template_kwargs"] = body.input.chat_template_kwargs
+                stream = engine.stream_chat(
+                    body.input.messages, tools=body.input.tools, **kwargs
+                )
+            else:
+                stream = engine.stream_generate(body.input.prompt, **kwargs)
+            while True:
+                pending = asyncio.ensure_future(_next_output(stream))
+                while True:
+                    done, _ = await asyncio.wait(
+                        {pending, abort_wait},
+                        timeout=keepalive_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if done:
+                        break
+                    yield b": ka\n\n"
+                if pending not in done:
+                    yield _sse(
+                        "out",
+                        {
+                            "new_text": "",
+                            "finished": True,
+                            "finish_reason": "abort",
+                            **usage,
+                            "tool_calls": None,
+                        },
+                    )
+                    return
+                output = pending.result()
+                pending = None
+                if output is None:
+                    yield _sse(
+                        "error",
+                        {"code": "internal", "message": "engine stream ended early"},
+                    )
+                    return
+                usage = {
+                    "prompt_tokens": output.prompt_tokens,
+                    "completion_tokens": output.completion_tokens,
+                    "cached_tokens": output.cached_tokens,
+                }
+                yield _sse(
+                    "out",
+                    {
+                        "new_text": output.new_text,
+                        "finished": output.finished,
+                        "finish_reason": output.finish_reason
+                        if output.finished
+                        else None,
+                        **usage,
+                        "tool_calls": output.tool_calls,
+                    },
+                )
+                if output.finished:
+                    return
+        except Exception as exc:
+            code, _ = _classify(exc)
+            yield _sse("error", {"code": code, "message": str(exc)})
+        finally:
+            # Starlette's cancelled response scope would cancel this cleanup again.
+            with anyio.CancelScope(shield=True):
+                abort_wait.cancel()
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                    await asyncio.wait({pending})
+                if stream is not None:
+                    await stream.aclose()
+                if leased:
+                    await pool.release_engine(body.model)
+
+    @router.post("/generations")
+    async def generations(request: Request) -> Response:
+        body = await _parse(request, _GenerationRequest)
+        if isinstance(body, JSONResponse):
+            return body
+        if body.id in aborts:
+            return _error(
+                "duplicate_generation", f"generation '{body.id}' is still running", 409
+            )
+        abort = asyncio.Event()
+        aborts[body.id] = abort
+        return _GenerationResponse(
+            events(body, abort), lambda: aborts.pop(body.id, None)
+        )
+
+    @router.delete("/generations/{generation_id}")
+    async def delete_generation(generation_id: str) -> Response:
+        abort = aborts.get(generation_id)
+        if abort is not None:
+            abort.set()
+        return Response(status_code=204)
+
+    @router.post("/prepare")
+    async def prepare(request: Request) -> Response:
+        body = await _parse(request, _PrepareRequest)
+        if isinstance(body, JSONResponse):
+            return body
+        pool = get_pool()
+        try:
+            engine = await pool.get_engine(body.model, _lease=True)
+        except Exception as exc:
+            return _exception_response(exc)
+        try:
+            prepare_chat_prompt = getattr(engine, "prepare_chat_prompt", None)
+            if prepare_chat_prompt is None:
+                return _error(
+                    "unsupported", f"model '{body.model}' cannot prepare prompts", 501
+                )
+            prompt, token_ids = prepare_chat_prompt(
+                body.input.messages,
+                body.input.tools,
+                chat_template_kwargs=body.input.chat_template_kwargs,
+            )
+        except Exception as exc:
+            return _exception_response(exc)
+        finally:
+            await pool.release_engine(body.model)
+        return JSONResponse(
+            {
+                "prompt": prompt,
+                "prompt_tokens": len(token_ids),
+                "token_ids": [int(token) for token in token_ids],
+            }
+        )
+
+    @router.get("/memory")
+    async def memory() -> dict[str, Any]:
+        pool = get_pool()
+        status = pool.get_status()
+        rows = []
+        reserved = 0
+        for row in status["models"]:
+            entry = pool.get_entry(row["id"])
+            loaded = row["loaded"]
+            if row["is_loading"]:
+                reserved += row["resident_estimated_size"]
+            rows.append(
+                {
+                    "id": row["id"],
+                    "loaded": loaded,
+                    "loading": row["is_loading"],
+                    "pinned": row["pinned"],
+                    "estimated_bytes": row["estimated_size"],
+                    "resident_bytes": (
+                        row["actual_size"] or row["resident_estimated_size"]
+                        if loaded
+                        else 0
+                    ),
+                    "leases": entry.in_use,
+                    "active": entry.engine.active_request_count() if loaded else 0,
+                }
+            )
+        return {
+            "resident_bytes": status["current_model_memory"],
+            "reserved_bytes": reserved,
+            "models": rows,
+        }
+
+    @router.post("/models/{model_id}/evict")
+    async def evict(model_id: str, request: Request) -> Response:
+        body = await _parse(request, _EvictRequest)
+        if isinstance(body, JSONResponse):
+            return body
+        pool = get_pool()
+        if pool.get_entry(model_id) is None:
+            return _error("model_not_found", f"Model '{model_id}' not found", 404)
+        try:
+            evicted = await pool.request_unload(
+                model_id, reason="ewp evict", abort_active=body.abort_active
+            )
+        except Exception as exc:
+            return _exception_response(exc)
+        return JSONResponse({"id": model_id, "evicted": evicted})
+
+    @router.post("/embeddings")
+    async def embeddings(request: Request) -> Response:
+        body = await _parse(request, _EmbeddingsRequest)
+        if isinstance(body, JSONResponse):
+            return body
+        pool = get_pool()
+        try:
+            engine = await pool.get_engine(body.model, _lease=True)
+        except Exception as exc:
+            return _exception_response(exc)
+        try:
+            if not isinstance(engine, EmbeddingEngine):
+                return _error(
+                    "invalid_request",
+                    f"Model '{body.model}' is not an embedding model",
+                    400,
+                )
+            output = await engine.embed(body.input)
+        except Exception as exc:
+            return _exception_response(exc)
+        finally:
+            await pool.release_engine(body.model)
+        return JSONResponse(
+            {
+                "embeddings": output.embeddings,
+                "total_tokens": output.total_tokens,
+                "dimensions": output.dimensions,
+            }
+        )
+
+    @router.post("/rerank")
+    async def rerank(request: Request) -> Response:
+        body = await _parse(request, _RerankRequest)
+        if isinstance(body, JSONResponse):
+            return body
+        pool = get_pool()
+        try:
+            engine = await pool.get_engine(body.model, _lease=True)
+        except Exception as exc:
+            return _exception_response(exc)
+        try:
+            if not isinstance(engine, RerankerEngine):
+                return _error(
+                    "invalid_request",
+                    f"Model '{body.model}' is not a reranker model",
+                    400,
+                )
+            output = await engine.rerank(body.query, body.documents, top_n=body.top_n)
+        except Exception as exc:
+            return _exception_response(exc)
+        finally:
+            await pool.release_engine(body.model)
+        return JSONResponse(
+            {
+                "scores": output.scores,
+                "indices": output.indices,
+                "total_tokens": output.total_tokens,
+            }
+        )
+
+    @router.post("/config/apply")
+    async def config_apply() -> Response:
+        return _error(
+            "unsupported", "config/apply is not implemented by this host", 501
+        )
+
+    return router
+```
+
+- [ ] **Step 4: Build `omlx-conform` and run the tests to verify they pass**
+
+Run: `(cd native && CARGO_BUILD_JOBS=2 cargo build -p omlx-conform) && . /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 tests/test_ewp_host.py -q -rs 2>/dev/null | grep -E "passed|failed|SKIPPED"`
+Expected: `25 passed` and no `SKIPPED` line, in about 15 s. Run it twice more; the result must not change.
+
+- [ ] **Step 5: Check that the R2 suites are unaffected**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py -q 2>/dev/null | tail -1`
+Expected: `288 passed, 3 skipped`.
+
+- [ ] **Step 6: Lint**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && ruff format --check omlx/worker/ewp_host.py tests/test_ewp_host.py && ruff check omlx/worker/ewp_host.py tests/test_ewp_host.py`
+Expected: `2 files already formatted` and `All checks passed!`.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add omlx/worker/ewp_host.py \
+  tests/test_ewp_host.py
+git commit -F - <<'EOF'
+feat: serve EWP v1 from the Python engine pool
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+EOF
+```
+
+### Task 9: Recorded HTTP goldens and the E2 replay
+
+**Model:** sonnet
+**Chain:** contracts
+**Depends on:** 7, 8
+
+**Files:**
+- Create (generated): `tests/conformance/goldens/http/test_api_auth.jsonl`, `tests/conformance/goldens/http/test_server_endpoints.jsonl`, `tests/conformance/goldens/http/test_server_queue_full_handler.jsonl`, `tests/conformance/goldens/http/test_sse_keepalive.jsonl`
+- Modify: `tests/conformance/test_recorder.py` (import block and two tests appended)
+
+**Interfaces:**
+- Consumes (Task 7): the plugin options `-p tests.conformance.recorder --omlx-http-record=DIR` and `--omlx-http-replay=DIR --omlx-conform=PATH`, `GOLDEN_DIR`, `masks.json`; in `test_recorder.py` the helpers `replay(golden_dir: Path, test_file: str) -> subprocess.CompletedProcess`, the `needs_conform` marker and the `socket_dir` fixture defined in Task 7.
+- Produces: the committed goldens of the four R2 suites (design R2, R3: they come from the existing HTTP suites with their mock engines). Track F replays them through the front door with the same plugin.
+
+The goldens are raw recordings: ids, timestamps, temporary paths in `/admin/api/global-settings` and similar values stay in the files and are neutralised by `masks.json` at comparison time. They are not byte-reproducible, so there is no extractor test; the replay is the drift check.
+
+- [ ] **Step 1: Record the goldens**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 -p tests.conformance.recorder --omlx-http-record=tests/conformance/goldens/http tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py -q 2>/dev/null | tail -2 && wc -l tests/conformance/goldens/http/*.jsonl`
+Expected: `omlx-http-record: 261 exchanges`, `288 passed, 3 skipped`, and line counts 70 `test_api_auth.jsonl`, 183 `test_server_endpoints.jsonl`, 6 `test_server_queue_full_handler.jsonl`, 2 `test_sse_keepalive.jsonl` (261 total).
+
+- [ ] **Step 2: Replay the goldens against the in-process app (E2)**
+
+Run: `(cd native && CARGO_BUILD_JOBS=2 cargo build -p omlx-conform) && . /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 -p tests.conformance.recorder --omlx-http-replay=tests/conformance/goldens/http --omlx-conform=native/target/debug/omlx-conform tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py -q 2>/dev/null | grep -E "DIFF|omlx-http-replay|passed"`
+Expected: no `DIFF` line, `omlx-http-replay: 261 exchanges, 0 differences` and `288 passed, 3 skipped` (about 50 s). If a `DIFF` line appears, the field it names is volatile only when two recordings of the same suite differ there; then add its pointer to the matching rule in `masks.json` and say so in the task report. Never add a non-volatile field.
+
+- [ ] **Step 3: Write the failing tests**
+
+In `tests/conformance/test_recorder.py`, replace the import block from `tests.conformance.recorder` with:
+
+```python
+from tests.conformance.recorder import (
+    GOLDEN_DIR,
+    OPENAPI_SNAPSHOT,
+    REPO_ROOT,
+    openapi_snapshot,
+    serve_on_uds,
+)
+```
+
+and append at the end of the file:
+
+```python
+
+@needs_conform
+def test_replay_of_the_committed_goldens_has_no_difference():
+    result = replay(GOLDEN_DIR, "tests/test_sse_keepalive.py")
+    assert result.returncode == 0, result.stdout
+    assert "omlx-http-replay: 2 exchanges, 0 differences" in result.stdout
+
+
+@needs_conform
+def test_replay_reports_a_seeded_mutation(socket_dir):
+    golden = (GOLDEN_DIR / "test_sse_keepalive.jsonl").read_text(encoding="utf-8")
+    assert golden.count('\\"content\\":\\"Hi\\"') == 1
+    (socket_dir / "test_sse_keepalive.jsonl").write_text(
+        golden.replace('\\"content\\":\\"Hi\\"', '\\"content\\":\\"Ho\\"'),
+        encoding="utf-8",
+    )
+    result = replay(socket_dir, "tests/test_sse_keepalive.py")
+    assert result.returncode == 1, result.stdout
+    diffs = [line for line in result.stdout.splitlines() if line.startswith("DIFF")]
+    assert diffs == [
+        "DIFF tests/test_sse_keepalive.py::TestStreamingRoutesShareKeepaliveIdentity"
+        "::test_chat_completion_stream #0 POST /v1/chat/completions: stream event 2 "
+        '(message): text at /choices/0/delta/content golden "Ho there" != actual "Hi there"'
+    ]
+    assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
+```
+
+- [ ] **Step 4: Run the tests to verify they fail without the goldens, then pass**
+
+Run: `mv tests/conformance/goldens/http/test_sse_keepalive.jsonl /tmp/test_sse_keepalive.jsonl.aside && . /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 tests/conformance/test_recorder.py -q 2>/dev/null | tail -1; mv /tmp/test_sse_keepalive.jsonl.aside tests/conformance/goldens/http/test_sse_keepalive.jsonl`
+Expected: `2 failed, 6 passed` (the replay finds no recorded exchange; the mutation test cannot read the golden), then the golden is back in place.
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 tests/conformance/test_recorder.py -q -rs`
+Expected: `8 passed`, no `SKIPPED` line. `test_replay_reports_a_seeded_mutation` sees exactly the line `DIFF tests/test_sse_keepalive.py::TestStreamingRoutesShareKeepaliveIdentity::test_chat_completion_stream #0 POST /v1/chat/completions: stream event 2 (message): text at /choices/0/delta/content golden "Ho there" != actual "Hi there"`.
+
+- [ ] **Step 5: Lint**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && ruff format --check tests/conformance/test_recorder.py && ruff check tests/conformance/test_recorder.py`
+Expected: `1 file already formatted` and `All checks passed!`.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add tests/conformance/test_recorder.py \
+  tests/conformance/goldens/http/test_api_auth.jsonl \
+  tests/conformance/goldens/http/test_server_endpoints.jsonl \
+  tests/conformance/goldens/http/test_server_queue_full_handler.jsonl \
+  tests/conformance/goldens/http/test_sse_keepalive.jsonl
+git commit -F - <<'EOF'
+test: record HTTP goldens of the front-door gate suites
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+EOF
+```
+
+### Task 10: Exit check (E2, E7)
+
+**Model:** sonnet
+**Chain:** exit
+**Depends on:** 1, 2, 3, 4, 5, 6, 7, 8, 9
+
+**Files:**
+- Create: `.superpowers/sdd/contracts-ewp/exit.md` (git-excluded; not committed)
+
+**Interfaces:**
+- Consumes: everything above, on the merged `claude/native-rewrite` branch: `omlx-conform` (`replay`, `ewp`, `ewp-fake`), the recorder plugin, `tests/conformance/goldens/http/`, `tests/test_ewp_host.py`, `tests/conformance/test_recorder.py`, `tests/conformance/test_tiny_model.py`.
+- Produces: `exit.md` with the command, the exit code and the deciding output lines of every step below, and one verdict line per criterion (`E2: pass|fail`, `E7: pass|fail`).
+
+Exit criteria (`.superpowers/tracks.md`, track B): E2 at library level (replaying the committed goldens against the in-process Python app served on a socket reports zero differences, and a seeded mutation is reported) and E7 (the EWP suite passes on the fake host and on `ewp_host.py` with the tiny model; text reassembled from EWP events equals the text of the direct `/v1/chat/completions` stream for the same greedy request). This task changes no tracked file. When a step fails, record it, do not fix code here; the failure goes back to the owning task.
+
+- [ ] **Step 1: Rust crates are clean and their tests pass**
+
+Run: `cd native && cargo fmt -p omlx-ewp -p omlx-conform --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-ewp -p omlx-conform --all-targets -- -D warnings && CARGO_BUILD_JOBS=2 cargo test -p omlx-ewp -p omlx-conform 2>&1 | grep "test result"; CARGO_BUILD_JOBS=2 cargo build -p omlx-conform`
+Expected: no fmt output, clippy without warnings, and only `test result: ok.` lines: per test target `5, 6, 4, 4, 4, 2` (omlx-conform: masks, compare, golden, replay, ewp_suite, cli, in cargo's order) and `6, 8, 4, 3` (omlx-ewp: client, fake, schema, sse), plus the empty unit and doc test targets.
+
+- [ ] **Step 2: E7 on the fake host, through the binary**
+
+Run:
+
+```bash
+D=$(mktemp -d /tmp/ewpexitXXXX) && mkfifo "$D/out"
+native/target/debug/omlx-conform ewp-fake --uds "$D/fake.sock" > "$D/out" &
+FAKE=$!
+read -r READY < "$D/out" && echo "$READY"
+native/target/debug/omlx-conform ewp --uds "$D/fake.sock" --model fake-llm --embedding-model fake-embed --rerank-model fake-rerank; echo "exit $?"
+kill -TERM "$FAKE"; wait "$FAKE"; echo "fake exit $?"; ls "$D"
+```
+
+Expected: `listening <D>/fake.sock`, fourteen `ok` lines from `ok hello` to `ok rerank`, `ewp conformance: 14 passed, 0 skipped, 0 failed`, `exit 0`, `fake exit 0`, and `ls` shows only `out` (the socket was removed).
+
+- [ ] **Step 3: E7 on `ewp_host.py` with the tiny model, and the Python units**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 tests/test_ewp_host.py tests/conformance/test_tiny_model.py tests/conformance/test_recorder.py -q -rs 2>/dev/null | tail -3`
+Expected: `37 passed` and no `SKIPPED` line. This includes `test_conformance_suite_passes_on_the_python_host` (`ewp conformance: 12 passed, 2 skipped, 0 failed`; the two skips are the embedding and rerank checks, which need models the tiny-model pool does not have) and `test_ewp_text_equals_the_public_chat_stream` (EWP text equals the `/v1/chat/completions` stream text, same finish reason, usage 6 and 16).
+
+- [ ] **Step 4: E2, zero differences over the committed goldens**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 -p tests.conformance.recorder --omlx-http-replay=tests/conformance/goldens/http --omlx-conform=native/target/debug/omlx-conform tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py -q 2>/dev/null | grep -E "DIFF|omlx-http-replay|passed"; echo "exit ${PIPESTATUS[0]}"`
+Expected: no `DIFF` line, `omlx-http-replay: 261 exchanges, 0 differences`, `288 passed, 3 skipped`, `exit 0`. If other tracks have changed the Python routes since Task 9, a difference here is a contract change and is recorded as such.
+
+- [ ] **Step 5: E2, a seeded mutation is reported**
+
+Run:
+
+```bash
+M=$(mktemp -d /tmp/e2mutXXXX) && cp tests/conformance/goldens/http/*.jsonl "$M/"
+python3 - "$M/test_server_queue_full_handler.jsonl" <<'PY'
+import json, sys
+path = sys.argv[1]
+records = [json.loads(line) for line in open(path, encoding="utf-8")]
+records[0]["response"]["status"] = 500
+open(path, "w", encoding="utf-8").write("".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in records))
+PY
+. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 -p tests.conformance.recorder --omlx-http-replay="$M" --omlx-conform=native/target/debug/omlx-conform tests/test_server_queue_full_handler.py -q 2>/dev/null | grep -E "DIFF|omlx-http-replay"; echo "exit ${PIPESTATUS[0]}"
+```
+
+Expected: exactly one line `DIFF tests/test_server_queue_full_handler.py::TestQueueFullHandler::test_api_route_uses_openai_error_body #0 GET /v1/raise: status: golden 500 != actual 503`, then `omlx-http-replay: 6 exchanges, 1 differences` and `exit 1`. (`test_replay_reports_a_seeded_mutation` in Step 3 covers a stream text mutation.)
+
+- [ ] **Step 6: The public contract and the workspace state**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m tests.conformance.recorder 2>/dev/null | cmp - tests/conformance/goldens/http/openapi.json && echo snapshot-current; git status --short; git status --short native/Cargo.lock`
+Expected: `snapshot-current`; `git status --short` lists at most ` M native/Cargo.lock` (the stale lock rewritten by cargo; record whether it is modified, do not commit it) and no other tracked or untracked file outside `.superpowers/`.
+
+- [ ] **Step 7: Write the results**
+
+Write `.superpowers/sdd/contracts-ewp/exit.md`: for Steps 1 to 6 the command, its exit code and the deciding lines; then `E2: pass` when Steps 4 and 5 matched, `E7: pass` when Steps 2 and 3 matched, otherwise `fail` with the step that failed; then the state of `native/Cargo.lock`. No commit.

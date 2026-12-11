@@ -554,7 +554,9 @@ Behind a Unix socket the ASGI scope has `client = None`, and Python decides secu
 
 - [ ] **Step 1: Write the module with its unit tests**
 
-Create `native/crates/omlx-server/src/headers.rs`. The `#[cfg(test)] mod tests` block at the end is the test step; write it first and the functions above it second, or both at once, as long as the tests below are present verbatim:
+The `#[cfg(test)] mod tests` block at the end of the file is the test step; the tests must be present verbatim.
+
+Create `native/crates/omlx-server/src/headers.rs`:
 
 ```rust
 // SPDX-License-Identifier: Apache-2.0
@@ -2410,3 +2412,1572 @@ git commit -m "feat: supervise the Python worker from the omlx-server binary
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
 ```
+
+### Task 6: `server.front_door` setting and supervisor pid
+
+**Model:** sonnet
+**Chain:** front-door
+**Depends on:** none (Python side; independent of Tasks 1 to 5, kept in this chain for Task 8)
+
+Design B1 and R7. The switch is the setting `server.front_door` with values `FRONT_DOORS = ("python", "native")`, default `"python"`, read at server start (so the admin API stores it without adding it to `runtime_applied`), with a settings UI entry in the Advanced section next to the SSE keep-alive mode. The three couplings of B1 move from `os.getpid()` to the pid that stands for the server: `ServerState.server_pid` is `supervisor_pid` when this process is a worker (set by `init_server(supervisor_pid=...)`, which Task 7 calls) and `os.getpid()` otherwise. `/health` reports it, the restart route signals it (the front door forwards the SIGTERM and exits with the worker, so the app sees the process it started end), and the GPU power marker stores it (`GpuPowerLimiter(owner_pid=...)`), so a second server sees the cap as held while the front door lives, and the next start after both are gone removes it.
+
+The one existing-test change: `tests/test_settings.py::TestServerSettings::test_to_dict` compares `ServerSettings().to_dict()` with an exact dict; the new field adds `"front_door": "python"` as its last key. Translations: only `en.json` is edited; `apps/omlx-web/normalize_i18n.py` copies the four new keys, in English, into the other eleven files at the same position (this is what `make web` does; `make web` also rebuilds CSS, which this change does not need).
+
+**Files:**
+- Create: `tests/test_front_door_setting.py`
+- Modify: `omlx/settings.py` (constant `FRONT_DOORS`, field, `from_dict`, `validate`)
+- Modify: `omlx/admin/routes.py` (import, `GlobalSettingsRequest.front_door`, `_schedule_self_terminate`, `restart_server` docstring, `_global_settings_response`, `update_global_settings`)
+- Modify: `omlx/server.py` (`ServerState.supervisor_pid`, `ServerState.server_pid`, `init_server(supervisor_pid=...)`, `/health`)
+- Modify: `omlx/utils/gpu_power.py` (`GpuPowerLimiter(owner_pid=...)`)
+- Modify: `apps/omlx-web/omlx_web/templates/dashboard/_settings.html`, `apps/omlx-web/omlx_web/static/js/dashboard.js`, `apps/omlx-web/omlx_web/i18n/en.json`, and through the normalizer the other 11 `apps/omlx-web/omlx_web/i18n/*.json`
+- Modify: `tests/test_settings.py` (one added line)
+
+**Interfaces:**
+- Consumes: nothing from earlier tasks.
+- Produces (used by Task 7):
+  - `omlx.settings.FRONT_DOORS: tuple[str, str] = ("python", "native")`; `ServerSettings.front_door: str = "python"`
+  - `omlx.server.init_server(..., supervisor_pid: int | None = None)`
+  - `omlx.server.ServerState.supervisor_pid: int | None`, property `server_pid -> int`
+  - `omlx.utils.gpu_power.GpuPowerLimiter(base_path, cap=None, release_delay_s=15.0, check_interval_s=1.0, owner_pid: int | None = None)`
+  - Admin API: `POST /admin/api/global-settings` accepts `"front_door"`; invalid values answer 400 with detail `Invalid front_door: <value> (must be one of ['python', 'native'])`; `GET` reports `server.front_door`.
+
+- [ ] **Step 1: Write the failing tests**
+
+Create `tests/test_front_door_setting.py`:
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+"""The server.front_door setting, and the supervisor pid a worker reports."""
+
+import asyncio
+import os
+import signal
+import sys
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException, Response
+
+from omlx import server
+from omlx.admin import routes as admin_routes
+from omlx.settings import FRONT_DOORS, GlobalSettings, ServerSettings
+from omlx.utils import gpu_power
+from omlx.utils.gpu_power import GpuPowerLimiter
+
+
+class FakeCap:
+    supported = True
+
+    def __init__(self):
+        self.writes = []
+
+    def read_mw(self):
+        return 181795
+
+    def write_mw(self, milliwatts):
+        self.writes.append(milliwatts)
+        return True
+
+
+def test_front_door_defaults_to_python_and_round_trips():
+    assert FRONT_DOORS == ("python", "native")
+    assert ServerSettings().front_door == "python"
+    assert ServerSettings.from_dict({}).front_door == "python"
+    native = ServerSettings.from_dict({"front_door": "native"})
+    assert native.front_door == "native"
+    assert native.to_dict()["front_door"] == "native"
+
+
+def test_an_unknown_front_door_is_a_validation_error(tmp_path):
+    settings = GlobalSettings(base_path=tmp_path)
+    assert settings.validate() == []
+    settings.server.front_door = "rust"
+    assert settings.validate() == [
+        "Invalid front_door: rust (must be one of ['python', 'native'])"
+    ]
+
+
+@pytest.fixture
+def admin_settings(monkeypatch, tmp_path):
+    settings = GlobalSettings(base_path=tmp_path)
+    monkeypatch.setitem(
+        sys.modules, "omlx.server", SimpleNamespace(_server_state=SimpleNamespace())
+    )
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
+
+    async def save(_settings):
+        return None
+
+    monkeypatch.setattr(admin_routes, "_save_global_settings_async", save)
+    return settings
+
+
+@pytest.mark.asyncio
+async def test_admin_api_stores_the_front_door(admin_settings):
+    result = await admin_routes.update_global_settings(
+        admin_routes.GlobalSettingsRequest(front_door="native"), is_admin=True
+    )
+    assert admin_settings.server.front_door == "native"
+    assert "front_door" not in result["runtime_applied"]
+    response = admin_routes._global_settings_response(admin_settings)
+    assert response["server"]["front_door"] == "native"
+
+
+@pytest.mark.asyncio
+async def test_admin_api_rejects_an_unknown_front_door(admin_settings):
+    with pytest.raises(HTTPException) as raised:
+        await admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(front_door="rust"), is_admin=True
+        )
+    assert raised.value.status_code == 400
+    assert raised.value.detail == (
+        "Invalid front_door: rust (must be one of ['python', 'native'])"
+    )
+    assert admin_settings.server.front_door == "python"
+
+
+@pytest.mark.asyncio
+async def test_health_reports_the_supervisor_pid(monkeypatch):
+    monkeypatch.setattr(server._server_state, "pinned_preload_complete", True)
+    monkeypatch.setattr(server._server_state, "supervisor_pid", None)
+    assert (await server.health(Response()))["pid"] == os.getpid()
+    monkeypatch.setattr(server._server_state, "supervisor_pid", 4242)
+    assert (await server.health(Response()))["pid"] == 4242
+
+
+@pytest.mark.asyncio
+async def test_restart_signals_the_supervisor(monkeypatch):
+    monkeypatch.setattr(server._server_state, "supervisor_pid", 4242)
+    sent = asyncio.Event()
+    calls = []
+
+    def kill(pid, number):
+        calls.append((pid, number))
+        sent.set()
+
+    monkeypatch.setattr(admin_routes.os, "kill", kill)
+    admin_routes._schedule_self_terminate(delay=0)
+    await asyncio.wait_for(sent.wait(), timeout=5)
+    assert calls == [(4242, signal.SIGTERM)]
+
+
+@pytest.mark.asyncio
+async def test_gpu_power_marker_names_the_owner_pid(tmp_path):
+    owner = os.getppid()
+    limiter = GpuPowerLimiter(
+        tmp_path,
+        cap=FakeCap(),
+        release_delay_s=60,
+        check_interval_s=60,
+        owner_pid=owner,
+    )
+    limiter.acquire(20)
+    assert (tmp_path / gpu_power.MARKER_NAME).read_text() == str(owner)
+    await limiter.close()
+
+
+def test_recover_removes_the_cap_of_its_own_owner_pid(tmp_path):
+    # A live process holds the marker: another server keeps it, its own worker does not.
+    marker = tmp_path / gpu_power.MARKER_NAME
+    owner = os.getppid()
+    marker.write_text(str(owner))
+    cap = FakeCap()
+    GpuPowerLimiter(tmp_path, cap=cap).recover()
+    assert cap.writes == []
+    GpuPowerLimiter(tmp_path, cap=cap, owner_pid=owner).recover()
+    assert cap.writes == [-1000]
+    assert not marker.exists()
+```
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_front_door_setting.py -q`
+Expected: collection error `ImportError: cannot import name 'FRONT_DOORS' from 'omlx.settings'`.
+
+- [ ] **Step 3: Apply the code change**
+
+Save the following patch as `.superpowers/sdd/front-door/task6.patch` and run `git apply .superpowers/sdd/front-door/task6.patch` from the worktree root (it must apply without fuzz; if `git apply` refuses, make the same edits by hand at the hunks shown):
+
+```diff
+diff --git a/apps/omlx-web/omlx_web/i18n/en.json b/apps/omlx-web/omlx_web/i18n/en.json
+index 848384e..4bbcc6f 100644
+--- a/apps/omlx-web/omlx_web/i18n/en.json
++++ b/apps/omlx-web/omlx_web/i18n/en.json
+@@ -1272,6 +1272,10 @@
+   "settings.advanced.sse_keepalive_mode_chunk": "Chunk (default, OpenClaw / WorkBuddy compatible)",
+   "settings.advanced.sse_keepalive_mode_comment": "Comment (legacy : keep-alive)",
+   "settings.advanced.sse_keepalive_mode_off": "Off (no keepalive)",
++  "settings.advanced.front_door": "HTTP Front Door",
++  "settings.advanced.front_door_hint": "Which process accepts client connections. 'Python' is the built-in server (default). 'Native' starts the omlx-server front door and runs the Python server behind it. Applies after a restart; Python is used when omlx-server is not installed.",
++  "settings.advanced.front_door_python": "Python (default)",
++  "settings.advanced.front_door_native": "Native (omlx-server)",
+   "settings.language.section_label": "Language",
+   "settings.language.label": "Interface Language",
+   "settings.language.en": "English",
+diff --git a/apps/omlx-web/omlx_web/static/js/dashboard.js b/apps/omlx-web/omlx_web/static/js/dashboard.js
+index 67301aa..6c27174 100644
+--- a/apps/omlx-web/omlx_web/static/js/dashboard.js
++++ b/apps/omlx-web/omlx_web/static/js/dashboard.js
+@@ -181,7 +181,7 @@
+             // Global settings
+             globalSettings: {
+                 base_path: '',
+-                server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
++                server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', front_door: 'python', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
+                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
+                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
+                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
+@@ -1510,6 +1510,7 @@
+                             port: this.globalSettings.server.port,
+                             log_level: this.globalSettings.server.log_level,
+                             sse_keepalive_mode: this.globalSettings.server.sse_keepalive_mode,
++                            front_door: this.globalSettings.server.front_door,
+                             burst_decode_mode: this.globalSettings.server.burst_decode_mode,
+                             preserve_mid_system_cache: this.globalSettings.server.preserve_mid_system_cache,
+                             gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
+diff --git a/apps/omlx-web/omlx_web/templates/dashboard/_settings.html b/apps/omlx-web/omlx_web/templates/dashboard/_settings.html
+index 5c59873..1cd50d3 100644
+--- a/apps/omlx-web/omlx_web/templates/dashboard/_settings.html
++++ b/apps/omlx-web/omlx_web/templates/dashboard/_settings.html
+@@ -1345,6 +1345,17 @@
+                                                 <option value="off">{{ t('settings.advanced.sse_keepalive_mode_off') }}</option>
+                                             </select>
+                                         </div>
++                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
++                                            <div class="flex-1">
++                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.front_door') }}</label>
++                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.front_door_hint') }}</p>
++                                            </div>
++                                            <select x-model="globalSettings.server.front_door"
++                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
++                                                <option value="python">{{ t('settings.advanced.front_door_python') }}</option>
++                                                <option value="native">{{ t('settings.advanced.front_door_native') }}</option>
++                                            </select>
++                                        </div>
+                                     </div>
+                                 </div>
+                             </div>
+diff --git a/omlx/admin/routes.py b/omlx/admin/routes.py
+index 6e437f2..752bb78 100644
+--- a/omlx/admin/routes.py
++++ b/omlx/admin/routes.py
+@@ -119,6 +119,7 @@ from ..request import live_decode_rate
+ from ..torch_runtime import latest_transformers, torch_runtime
+ from ..settings import (
+     BURST_DECODE_MODES,
++    FRONT_DOORS,
+     SPLASH_ACTIVATIONS,
+     SPLASH_KV_FORMATS,
+     SPLASH_MAX_CONCURRENT_REQUESTS,
+@@ -815,6 +816,7 @@ class GlobalSettingsRequest(BaseModel):
+     log_level: str | None = None
+     server_aliases: list[str] | None = None
+     sse_keepalive_mode: str | None = None
++    front_door: str | None = None  # "python" / "native"; read at server start
+     auto_start_on_launch: bool | None = None
+     burst_decode_mode: str | None = None  # "off" / "light" / "balanced" / "aggressive"
+     preserve_mid_system_cache: bool | None = None
+@@ -4901,13 +4903,17 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
+ 
+ 
+ def _schedule_self_terminate(delay: float = 0.5) -> None:
+-    """Schedule ``os.kill(getpid(), SIGTERM)`` on the running loop.
++    """Schedule ``os.kill(server_pid, SIGTERM)`` on the running loop.
+ 
+     Extracted from the restart handler so tests can patch this seam
+     instead of mocking ``asyncio.get_running_loop`` globally (which
+-    interferes with FastAPI's TestClient portal).
++    interferes with FastAPI's TestClient portal). Behind the front door the
++    server pid is the front door's, which forwards the signal and exits
++    with this process.
+     """
+-    pid = os.getpid()
++    from ..server import _server_state
++
++    pid = _server_state.server_pid
+ 
+     def _kill() -> None:
+         try:
+@@ -4926,7 +4932,7 @@ async def restart_server(is_admin: bool = Depends(require_admin)):
+     """Trigger a server restart via the menubar supervisor.
+ 
+     The handler does not perform the restart itself — it returns 202 and
+-    schedules ``os.kill(os.getpid(), SIGTERM)`` 500ms after the response
++    schedules a SIGTERM to the server pid 500ms after the response
+     is queued. The menubar app's ``ServerManager._health_check_loop``
+     detects the process exit and respawns the server with a short
+     backoff (~5s).
+@@ -5182,6 +5188,7 @@ def _global_settings_response(global_settings):
+             "log_level": global_settings.server.log_level,
+             "server_aliases": list(global_settings.server.server_aliases),
+             "sse_keepalive_mode": global_settings.server.sse_keepalive_mode,
++            "front_door": global_settings.server.front_door,
+             "auto_start_on_launch": global_settings.server.auto_start_on_launch,
+             "burst_decode_mode": global_settings.server.burst_decode_mode,
+             "preserve_mid_system_cache": getattr(
+@@ -5496,6 +5503,14 @@ async def update_global_settings(
+             )
+         global_settings.server.sse_keepalive_mode = request.sse_keepalive_mode
+         runtime_applied.append("sse_keepalive_mode")
++    if request.front_door is not None:
++        if request.front_door not in FRONT_DOORS:
++            raise HTTPException(
++                status_code=400,
++                detail=f"Invalid front_door: {request.front_door} "
++                f"(must be one of {list(FRONT_DOORS)})",
++            )
++        global_settings.server.front_door = request.front_door
+     if request.burst_decode_mode is not None:
+         if request.burst_decode_mode not in BURST_DECODE_MODES:
+             raise HTTPException(
+diff --git a/omlx/server.py b/omlx/server.py
+index 6e2ad03..e2e34c2 100644
+--- a/omlx/server.py
++++ b/omlx/server.py
+@@ -344,6 +344,14 @@ class ServerState:
+     # Snapshot at init_server(). Settings may be edited while this process is
+     # running, but routes, navigation, and Bonjour switch together on restart.
+     distributed_inference_enabled: bool = False
++    # Pid of the front door when this process is its worker. Clients and the
++    # process supervisor know the server by that pid, not by the worker's.
++    supervisor_pid: int | None = None
++
++    @property
++    def server_pid(self) -> int:
++        """The pid that stands for the server towards clients and supervisors."""
++        return self.supervisor_pid or os.getpid()
+ 
+ 
+ # Global server state instance
+@@ -2555,6 +2563,7 @@ def init_server(
+     scheduler_config=None,
+     api_key: str | None = None,
+     global_settings: object | None = None,
++    supervisor_pid: int | None = None,
+ ):
+     """
+     Initialize server with model directories for multi-model serving.
+@@ -2648,7 +2657,10 @@ def init_server(
+         Path(global_settings.base_path) if global_settings else Path.home() / ".omlx"
+     )
+     _server_state.settings_manager = ModelSettingsManager(base_path)
+-    _server_state.gpu_power_limiter = gpu_power.GpuPowerLimiter(base_path)
++    _server_state.supervisor_pid = supervisor_pid
++    _server_state.gpu_power_limiter = gpu_power.GpuPowerLimiter(
++        base_path, owner_pid=supervisor_pid
++    )
+     _server_state.gpu_power_limiter.recover()
+ 
+     # Get pinned models from settings file only (managed via admin page)
+@@ -3500,7 +3512,7 @@ async def health(response: Response):
+         "default_model": _server_state.default_model,
+         "engine_pool": pool_status,
+         "mcp": mcp_info,
+-        "pid": os.getpid(),
++        "pid": _server_state.server_pid,
+     }
+ 
+ 
+diff --git a/omlx/settings.py b/omlx/settings.py
+index f1aaef9..21f132e 100644
+--- a/omlx/settings.py
++++ b/omlx/settings.py
+@@ -192,6 +192,11 @@ def burst_decode_env(mode: str) -> dict[str, str]:
+     }
+ 
+ 
++# Who owns the listening sockets: this process, or the omlx-server front door
++# with this process as its worker.
++FRONT_DOORS = ("python", "native")
++
++
+ @dataclass
+ class ServerSettings:
+     """Server configuration settings."""
+@@ -224,6 +229,8 @@ class ServerSettings:
+     # 5 minutes). A client that talks to the server less often than this pays
+     # the first-command stall on every request; raise it to cover that gap.
+     gpu_keep_warm_idle_window: float = 300.0
++    # One of FRONT_DOORS; read when the server starts.
++    front_door: str = "python"
+ 
+     def max_audio_upload_bytes(self) -> int:
+         """Configured audio upload limit in bytes. Non-positive sizes raise ValueError."""
+@@ -276,6 +283,7 @@ class ServerSettings:
+             gpu_keep_warm_idle_window=float(
+                 data.get("gpu_keep_warm_idle_window", 300.0)
+             ),
++            front_door=data.get("front_door", "python"),
+         )
+ 
+ 
+@@ -1886,6 +1894,12 @@ class GlobalSettings:
+                 f"(must be one of {valid_keepalive_modes})"
+             )
+ 
++        if self.server.front_door not in FRONT_DOORS:
++            errors.append(
++                f"Invalid front_door: {self.server.front_door} "
++                f"(must be one of {list(FRONT_DOORS)})"
++            )
++
+         try:
+             audio_upload_size = parse_size(self.server.max_audio_upload_size)
+             if audio_upload_size <= 0:
+diff --git a/omlx/utils/gpu_power.py b/omlx/utils/gpu_power.py
+index 507f174..712d47f 100644
+--- a/omlx/utils/gpu_power.py
++++ b/omlx/utils/gpu_power.py
+@@ -168,9 +168,13 @@ class GpuPowerLimiter:
+         cap=None,
+         release_delay_s: float = 15.0,
+         check_interval_s: float = 1.0,
++        owner_pid: int | None = None,
+     ) -> None:
+         self._cap = cap if cap is not None else _get_agx()
+         self._marker = Path(base_path) / MARKER_NAME
++        # A worker behind the front door marks the cap with the front door's
++        # PID, the one a process supervisor knows the server by.
++        self._owner_pid = owner_pid or os.getpid()
+         self._release_delay_s = release_delay_s
+         self._check_interval_s = check_interval_s
+         self._active: Counter[int] = Counter()
+@@ -192,7 +196,7 @@ class GpuPowerLimiter:
+         except (OSError, ValueError):
+             owner = 0
+         # The marker holds the owner's PID; a live owner still holds its cap.
+-        if owner and owner != os.getpid() and _pid_alive(owner):
++        if owner and owner != self._owner_pid and _pid_alive(owner):
+             return
+         if self._cap.supported:
+             if not self._cap.write_mw(_UNCAPPED_MW):
+@@ -281,7 +285,7 @@ class GpuPowerLimiter:
+     def _mark(self) -> bool:
+         try:
+             self._marker.parent.mkdir(parents=True, exist_ok=True)
+-            self._marker.write_text(str(os.getpid()))
++            self._marker.write_text(str(self._owner_pid))
+         except OSError as e:
+             logger.warning(f"Cannot write {self._marker}; not capping GPU power: {e}")
+             return False
+diff --git a/tests/test_settings.py b/tests/test_settings.py
+index c2bc86d..e53bf1e 100644
+--- a/tests/test_settings.py
++++ b/tests/test_settings.py
+@@ -96,6 +96,7 @@ class TestServerSettings:
+             "max_image_side_length": 2048,
+             "gpu_keep_warm_interval": 0.5,
+             "gpu_keep_warm_idle_window": 300.0,
++            "front_door": "python",
+         }
+ 
+     def test_from_dict_distributed_inference_is_opt_in(self):
+```
+
+- [ ] **Step 4: Propagate the new UI strings to the other languages**
+
+Run: `python apps/omlx-web/normalize_i18n.py`
+Expected: for each of the 11 non-English files a line `Normalizing <code>.json...` followed by `  Warning: 4 missing keys filled with English fallback: {...}` naming `settings.advanced.front_door`, `settings.advanced.front_door_hint`, `settings.advanced.front_door_python`, `settings.advanced.front_door_native` (set order varies), then `Done.`
+
+Run: `git diff --stat -- apps/omlx-web/omlx_web/i18n`
+Expected: `12 files changed, 48 insertions(+)`.
+
+- [ ] **Step 5: Run the tests**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_front_door_setting.py -q`
+Expected: `8 passed`.
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_front_door_setting.py tests/test_settings.py tests/test_gpu_power.py tests/test_admin_restart.py tests/test_gpu_keep_warm.py -q`
+Expected: `381 passed`.
+
+- [ ] **Step 6: Lint the new test file**
+
+Run: `black --check tests/test_front_door_setting.py && ruff check tests/test_front_door_setting.py`
+Expected: `1 file would be left unchanged.` and `All checks passed!`
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add tests/test_front_door_setting.py tests/test_settings.py omlx/settings.py omlx/admin/routes.py omlx/server.py omlx/utils/gpu_power.py apps/omlx-web/omlx_web/templates/dashboard/_settings.html apps/omlx-web/omlx_web/static/js/dashboard.js apps/omlx-web/omlx_web/i18n
+git commit -m "feat: add server.front_door setting and report the supervisor pid
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 7: Python worker mode and the exec
+
+**Model:** opus
+**Chain:** front-door
+**Depends on:** 6
+
+Design B1, B3 and R7, Python side. `omlx serve` stays the entry point the app and the CLI use. When `server.front_door == "native"` and the `omlx-server` binary is found (next to `sys.executable`, then on `PATH`), `serve_command` runs its normal start-up up to the point where it would bind (banner, settings load and CLI-override save, logging), then `os.execv`s the binary with: `--listen` for each HTTP host (`127.0.0.1` only when TLS is on, exactly as the Python server binds today), `--tls-listen`/`--tls-cert`/`--tls-key` when TLS is on, `--upstream-uds <base>/run/pyhost-<port>.sock`, `--log-level`, then `--` and this process's own command line (`sys.executable` plus `sys.orig_argv[1:]`) with `--worker --uds <sock> --supervisor-pid <pid>` appended. The pid survives `execv`, so the supervisor pid is the pid the app started. `<base>/run` is created with mode 0700 (the worker trusts the peer headers, so only this user may connect); a socket path longer than 103 bytes (macOS `sun_path` limit) or a missing binary prints a warning and the Python server runs as before.
+
+In worker mode (`--worker`, which requires `--uds` and `--supervisor-pid`, all hidden from `--help`): a daemon thread reads stdin and calls `os._exit(1)` on EOF (the lifeline from Task 5); the banner, `Log directory:` line and CLI-override save are skipped (the parent did them before the exec); no TCP or TLS listener is bound; the app is served on the Unix socket (stale file removed first, socket chmod 0600) through `WorkerConfig`, whose `load()` wraps the app in `PeerScopeMiddleware` outermost; and `init_server` gets `supervisor_pid` (Task 6 wiring). `PeerScopeMiddleware` removes `x-omlx-peer`, `x-omlx-local`, `x-omlx-scheme` from `http` and `websocket` scopes and sets `scope["client"]`, `scope["server"]` (`(host, port)`, IPv6 brackets removed) and `scope["scheme"]` (`http`/`https`, or `ws`/`wss` for WebSockets); unparsable values leave the scope as it was.
+
+`_front_door_command` reads `server.front_door` with `getattr(..., "python")` because `tests/test_cli.py` runs `serve_command` with `SimpleNamespace` settings that lack the field; everywhere else the attribute is read directly.
+
+**Files:**
+- Create: `omlx/worker/peer_scope.py`
+- Modify: `omlx/cli.py`
+- Test: `tests/test_worker_mode.py`
+
+**Interfaces:**
+- Consumes: `omlx.settings.ServerSettings.front_door` and `omlx.server.init_server(supervisor_pid=...)` (Task 6). The `omlx-server` command line of Task 5: `omlx-server [--listen A]... [--tls-listen A --tls-cert F --tls-key F] --upstream-uds S --log-level L -- COMMAND...`; the peer header wire format of Task 2 (`ip:port`, `[ipv6]:port`, `http`/`https`).
+- Produces (used by Task 8):
+  - `omlx.worker.peer_scope.PeerScopeMiddleware(app)` (ASGI3)
+  - `omlx.worker.peer_scope.WorkerConfig(uvicorn.Config)` (same constructor as `uvicorn.Config`)
+  - `omlx.cli._front_door_command(settings, http_hosts: list[str], bind_hosts: list[str]) -> list[str] | None`
+  - `omlx.cli._watch_lifeline() -> None`
+  - `omlx.cli._bind_worker_socket(uds: str, **options) -> tuple[WorkerConfig, list[socket.socket]]`
+  - CLI: `omlx serve ... --worker --uds PATH --supervisor-pid PID`
+
+- [ ] **Step 1: Write the failing tests**
+
+Create `tests/test_worker_mode.py`:
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+"""Worker mode: the Python server behind the native front door."""
+
+import os
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from omlx import cli
+from omlx.settings import GlobalSettings
+from omlx.worker.peer_scope import PeerScopeMiddleware, WorkerConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+async def _scope_after_middleware(scope):
+    seen = {}
+
+    async def app(scope, receive, send):
+        seen.update(scope)
+
+    await PeerScopeMiddleware(app)(scope, None, None)
+    return seen
+
+
+def _http_scope(headers, kind="http"):
+    return {
+        "type": kind,
+        "scheme": "ws" if kind == "websocket" else "http",
+        "client": None,
+        "server": None,
+        "headers": headers,
+    }
+
+
+@pytest.mark.asyncio
+async def test_peer_headers_are_removed_from_the_scope():
+    scope = await _scope_after_middleware(
+        _http_scope(
+            [
+                (b"host", b"example.test"),
+                (b"x-omlx-peer", b"192.0.2.7:51000"),
+                (b"x-omlx-local", b"[::1]:8000"),
+                (b"x-omlx-scheme", b"https"),
+                (b"accept", b"*/*"),
+            ]
+        )
+    )
+    assert scope["client"] == ("192.0.2.7", 51000)
+    assert scope["server"] == ("::1", 8000)
+    assert scope["scheme"] == "https"
+    assert scope["headers"] == [(b"host", b"example.test"), (b"accept", b"*/*")]
+
+
+@pytest.mark.asyncio
+async def test_websocket_scheme_follows_the_client_connection():
+    for sent, expected in ((b"http", "ws"), (b"https", "wss")):
+        scope = await _scope_after_middleware(
+            _http_scope([(b"x-omlx-scheme", sent)], kind="websocket")
+        )
+        assert scope["scheme"] == expected
+
+
+@pytest.mark.asyncio
+async def test_unusable_peer_headers_leave_the_scope_alone():
+    scope = await _scope_after_middleware(
+        _http_scope(
+            [
+                (b"x-omlx-peer", b"nonsense"),
+                (b"x-omlx-local", b"127.0.0.1:port"),
+                (b"x-omlx-scheme", b"ftp"),
+            ]
+        )
+    )
+    assert (scope["client"], scope["server"], scope["scheme"]) == (None, None, "http")
+    assert scope["headers"] == []
+
+
+@pytest.mark.asyncio
+async def test_lifespan_passes_through_unchanged():
+    scope = {"type": "lifespan", "asgi": {"version": "3.0"}}
+    assert await _scope_after_middleware(scope) == scope
+
+
+def test_worker_config_puts_the_middleware_outermost(tmp_path):
+    async def app(scope, receive, send):
+        pass
+
+    config = WorkerConfig(app, uds=str(tmp_path / "w.sock"), lifespan="off")
+    config.load()
+    assert isinstance(config.loaded_app, PeerScopeMiddleware)
+
+
+def _settings(tmp_path, front_door="native"):
+    settings = GlobalSettings(base_path=tmp_path / "base")
+    settings.server.port = 8123
+    settings.server.front_door = front_door
+    return settings
+
+
+@pytest.fixture
+def interpreter(monkeypatch, tmp_path):
+    """A fake interpreter directory holding an omlx-server binary, and an empty PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "omlx-server").write_text("")
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    monkeypatch.setattr(
+        sys, "orig_argv", [str(bin_dir / "python"), "-m", "omlx.cli", "serve"]
+    )
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(os, "getpid", lambda: 4242)
+    return bin_dir
+
+
+def test_front_door_command_is_none_for_the_python_front_door(tmp_path, interpreter):
+    settings = _settings(tmp_path, front_door="python")
+    assert cli._front_door_command(settings, ["127.0.0.1"], ["127.0.0.1"]) is None
+
+
+def test_front_door_command_execs_the_supervisor(tmp_path, interpreter):
+    settings = _settings(tmp_path)
+    command = cli._front_door_command(settings, ["127.0.0.1", "::1"], ["127.0.0.1"])
+    uds = str(tmp_path / "base" / "run" / "pyhost-8123.sock")
+    assert command == [
+        str(interpreter / "omlx-server"),
+        "--listen",
+        "127.0.0.1:8123",
+        "--listen",
+        "[::1]:8123",
+        "--upstream-uds",
+        uds,
+        "--log-level",
+        "info",
+        "--",
+        str(interpreter / "python"),
+        "-m",
+        "omlx.cli",
+        "serve",
+        "--worker",
+        "--uds",
+        uds,
+        "--supervisor-pid",
+        "4242",
+    ]
+
+
+def test_front_door_command_terminates_tls_in_the_front_door(tmp_path, interpreter):
+    settings = _settings(tmp_path)
+    settings.tls.enabled = True
+    settings.tls.port = 8443
+    settings.tls.cert_file = "~/certs/cert.pem"
+    settings.tls.key_file = "/etc/omlx/key.pem"
+    command = cli._front_door_command(settings, ["127.0.0.1"], ["0.0.0.0"])
+    assert command[1:11] == [
+        "--listen",
+        "127.0.0.1:8123",
+        "--tls-listen",
+        "0.0.0.0:8443",
+        "--tls-cert",
+        str(Path("~/certs/cert.pem").expanduser()),
+        "--tls-key",
+        "/etc/omlx/key.pem",
+        "--upstream-uds",
+        str(tmp_path / "base" / "run" / "pyhost-8123.sock"),
+    ]
+
+
+def test_front_door_command_finds_the_binary_on_path(
+    tmp_path, interpreter, monkeypatch
+):
+    (interpreter / "omlx-server").unlink()
+    on_path = tmp_path / "tools"
+    on_path.mkdir()
+    binary = on_path / "omlx-server"
+    binary.write_text("")
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(on_path))
+    command = cli._front_door_command(_settings(tmp_path), ["127.0.0.1"], [])
+    assert command[0] == str(binary)
+
+
+def test_a_missing_binary_falls_back_to_the_python_server(
+    tmp_path, interpreter, capsys
+):
+    (interpreter / "omlx-server").unlink()
+    assert cli._front_door_command(_settings(tmp_path), ["127.0.0.1"], []) is None
+    assert capsys.readouterr().out == (
+        "Warning: server.front_door is native but omlx-server is not installed "
+        "(run `make native`); using the Python server\n"
+    )
+
+
+def test_a_socket_path_too_long_falls_back_to_the_python_server(
+    tmp_path, interpreter, capsys
+):
+    settings = _settings(tmp_path)
+    settings.base_path = tmp_path / ("b" * 120)
+    uds = settings.base_path / "run" / "pyhost-8123.sock"
+    assert cli._front_door_command(settings, ["127.0.0.1"], []) is None
+    assert capsys.readouterr().out == (
+        f"Warning: {uds} is too long for a Unix socket; using the Python server\n"
+    )
+
+
+def test_front_door_command_creates_a_private_run_directory(tmp_path, interpreter):
+    settings = _settings(tmp_path)
+    run_dir = tmp_path / "base" / "run"
+    run_dir.mkdir(parents=True)
+    run_dir.chmod(0o755)
+    cli._front_door_command(settings, ["127.0.0.1"], [])
+    assert stat.S_IMODE(run_dir.stat().st_mode) == 0o700
+
+
+def test_worker_socket_is_private_and_replaces_a_stale_file(tmp_path):
+    uds = tmp_path / "pyhost.sock"
+    uds.write_text("left over from a crash")
+    config, sockets = cli._bind_worker_socket(str(uds), log_level="warning")
+    try:
+        assert config.uds == str(uds)
+        assert [s.family for s in sockets] == [socket.AF_UNIX]
+        mode = uds.stat().st_mode
+        assert stat.S_ISSOCK(mode)
+        assert stat.S_IMODE(mode) == 0o600
+    finally:
+        for s in sockets:
+            s.close()
+
+
+def test_lifeline_eof_exits_the_worker():
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import threading\n"
+            "from omlx.cli import _watch_lifeline\n"
+            "_watch_lifeline()\n"
+            "print('ready', flush=True)\n"
+            "threading.Event().wait()\n",
+        ],
+        cwd=ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert child.stdout.readline() == "ready\n"
+    child.stdin.close()
+    assert child.wait(timeout=20) == 1
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--worker"],
+        ["--worker", "--uds", "/tmp/w.sock"],
+        ["--worker", "--supervisor-pid", "1"],
+    ],
+)
+def test_worker_needs_its_socket_and_supervisor(monkeypatch, capsys, flags):
+    monkeypatch.setattr(sys, "argv", ["omlx", "serve", *flags])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    assert exited.value.code == 2
+    assert capsys.readouterr().err.endswith(
+        "error: --worker requires --uds and --supervisor-pid\n"
+    )
+```
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_worker_mode.py -q`
+Expected: collection error `ModuleNotFoundError: No module named 'omlx.worker.peer_scope'`.
+
+- [ ] **Step 3: Write the middleware**
+
+Create `omlx/worker/peer_scope.py`:
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+"""Restore the client connection of requests that arrive through the front door."""
+
+from __future__ import annotations
+
+import uvicorn
+
+PEER_HEADER = b"x-omlx-peer"
+LOCAL_HEADER = b"x-omlx-local"
+SCHEME_HEADER = b"x-omlx-scheme"
+
+_SCHEMES = {
+    ("http", b"http"): "http",
+    ("http", b"https"): "https",
+    ("websocket", b"http"): "ws",
+    ("websocket", b"https"): "wss",
+}
+
+
+def _address(value: bytes | None) -> tuple[str, int] | None:
+    if value is None:
+        return None
+    host, _, port = value.decode("latin-1").rpartition(":")
+    if not host or not port.isdigit():
+        return None
+    return host.removeprefix("[").removesuffix("]"), int(port)
+
+
+class PeerScopeMiddleware:
+    """ASGI middleware that moves the front door's peer headers into the scope.
+
+    The front door accepts the client connection and reaches this process over
+    a Unix socket, where the ASGI server knows neither address. On every
+    request the front door replaces ``x-omlx-peer``, ``x-omlx-local`` and
+    ``x-omlx-scheme`` with the facts of the connection it accepted. This
+    middleware removes the three headers and sets ``scope["client"]``,
+    ``scope["server"]`` and ``scope["scheme"]`` from them, so the application
+    sees the request as if it had accepted the connection itself.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        found = {}
+        headers = []
+        for name, value in scope["headers"]:
+            if name in (PEER_HEADER, LOCAL_HEADER, SCHEME_HEADER):
+                found[name] = value
+            else:
+                headers.append((name, value))
+        scope = {**scope, "headers": headers}
+        peer = _address(found.get(PEER_HEADER))
+        if peer is not None:
+            scope["client"] = peer
+        local = _address(found.get(LOCAL_HEADER))
+        if local is not None:
+            scope["server"] = local
+        scheme = _SCHEMES.get((scope["type"], found.get(SCHEME_HEADER)))
+        if scheme is not None:
+            scope["scheme"] = scheme
+        await self.app(scope, receive, send)
+
+
+class WorkerConfig(uvicorn.Config):
+    """uvicorn configuration for a worker behind the front door."""
+
+    def load(self) -> None:
+        super().load()
+        # Outermost, so uvicorn's forwarded-header handling judges the real peer.
+        self.loaded_app = PeerScopeMiddleware(self.loaded_app)
+```
+
+- [ ] **Step 4: Add worker mode and the exec to the CLI**
+
+Save the following patch as `.superpowers/sdd/front-door/task7.patch` and run `git apply .superpowers/sdd/front-door/task7.patch` from the worktree root (if it does not apply cleanly, make the same edits by hand at the hunks shown):
+
+```diff
+diff --git a/omlx/cli.py b/omlx/cli.py
+index 83f65ad..5a1b781 100644
+--- a/omlx/cli.py
++++ b/omlx/cli.py
+@@ -21,8 +21,10 @@ import errno
+ import faulthandler
+ import math
+ import os
++import shutil
+ import socket
+ import sys
++import threading
+ from pathlib import Path
+ 
+ from ._version import __version__
+@@ -196,6 +198,83 @@ def _is_local_address(host: str) -> bool:
+     return True
+ 
+ 
++# The shortest sun_path of the supported systems (macOS), without its terminator.
++_UDS_PATH_LIMIT = 103
++
++
++def _front_door_command(settings, http_hosts, bind_hosts) -> list[str] | None:
++    """Build the command that hands this process over to the native front door.
++
++    Returns None when ``server.front_door`` is not ``native`` or the front door
++    cannot be used; the Python server then listens itself.
++    """
++    # tests/test_cli.py runs serve_command with SimpleNamespace settings without it.
++    if getattr(settings.server, "front_door", "python") != "native":
++        return None
++    from .integrations.base import bracket_host
++
++    binary = Path(sys.executable).with_name("omlx-server")
++    if not binary.is_file():
++        found = shutil.which("omlx-server")
++        if found is None:
++            print(
++                "Warning: server.front_door is native but omlx-server is not "
++                "installed (run `make native`); using the Python server"
++            )
++            return None
++        binary = Path(found)
++    run_dir = Path(settings.base_path) / "run"
++    uds = run_dir / f"pyhost-{settings.server.port}.sock"
++    if len(os.fsencode(uds)) > _UDS_PATH_LIMIT:
++        print(f"Warning: {uds} is too long for a Unix socket; using the Python server")
++        return None
++    # Only this user may reach the worker: it trusts the peer address it is told.
++    run_dir.mkdir(parents=True, exist_ok=True)
++    run_dir.chmod(0o700)
++
++    command = [str(binary)]
++    for h in http_hosts:
++        command += ["--listen", f"{bracket_host(h)}:{settings.server.port}"]
++    if settings.tls.enabled:
++        for h in bind_hosts:
++            command += ["--tls-listen", f"{bracket_host(h)}:{settings.tls.port}"]
++        command += [
++            "--tls-cert",
++            str(Path(settings.tls.cert_file).expanduser()),
++            "--tls-key",
++            str(Path(settings.tls.key_file).expanduser()),
++        ]
++    command += ["--upstream-uds", str(uds), "--log-level", settings.server.log_level]
++    command += ["--", sys.executable, *sys.orig_argv[1:]]
++    command += ["--worker", "--uds", str(uds), "--supervisor-pid", str(os.getpid())]
++    return command
++
++
++def _watch_lifeline() -> None:
++    """Exit as soon as stdin ends: the front door held its other end and is gone."""
++
++    def watch() -> None:
++        with contextlib.suppress(OSError):
++            while os.read(0, 4096):
++                pass
++        os._exit(1)
++
++    threading.Thread(target=watch, name="omlx-lifeline", daemon=True).start()
++
++
++def _bind_worker_socket(uds: str, **options):
++    """Bind the Unix socket on which a worker serves the front door."""
++    from .worker.peer_scope import WorkerConfig
++
++    with contextlib.suppress(FileNotFoundError):
++        os.unlink(uds)
++    config = WorkerConfig("omlx.server:app", uds=uds, **options)
++    sock = config.bind_socket()
++    # uvicorn opens the socket to every local user; see _front_door_command.
++    os.chmod(uds, 0o600)
++    return config, [sock]
++
++
+ def _with_https_listener(http_config, https_config, https_sockets):
+     import uvicorn
+ 
+@@ -249,20 +328,27 @@ def serve_command(args):
+ 
+     process_title.set_process_title()
+ 
++    # A worker serves the native front door, which started it from the same
++    # command line after the steps up to the bind below ran once already.
++    worker = getattr(args, "worker", False)
++    if worker:
++        _watch_lifeline()
++
+     try:
+         from ._build_info import build_number
+     except ImportError:
+         build_number = None
+ 
+-    # Print version banner
+-    print("\033[33moMLX - LLM inference, optimized for your Mac\033[0m")
+-    print("\033[33m├─ https://github.com/jundot/omlx\033[0m")
+-    if build_number:
+-        print(f"\033[33m├─ Version: {__version__}\033[0m")
+-        print(f"\033[33m└─ Build: {build_number}\033[0m")
+-    else:
+-        print(f"\033[33m└─ Version: {__version__}\033[0m")
+-    print()
++    if not worker:
++        # Print version banner
++        print("\033[33moMLX - LLM inference, optimized for your Mac\033[0m")
++        print("\033[33m├─ https://github.com/jundot/omlx\033[0m")
++        if build_number:
++            print(f"\033[33m├─ Version: {__version__}\033[0m")
++            print(f"\033[33m└─ Build: {build_number}\033[0m")
++        else:
++            print(f"\033[33m└─ Version: {__version__}\033[0m")
++        print()
+ 
+     # Initialize global settings first (to get log_level from file if not specified)
+     settings = init_settings(base_path=args.base_path, cli_args=args)
+@@ -360,7 +446,7 @@ def serve_command(args):
+ 
+     # Save CLI args to settings.json if non-default values provided
+     saved_overrides: list[str] = []
+-    if _has_cli_overrides(args):
++    if not worker and _has_cli_overrides(args):
+         try:
+             saved_overrides = settings.save_cli_overrides(args)
+             print("Saved CLI arguments to settings.json")
+@@ -375,7 +461,8 @@ def serve_command(args):
+         include_request_id=True,
+         retention_days=settings.logging.retention_days,
+     )
+-    print(f"Log directory: {log_dir}")
++    if not worker:
++        print(f"Log directory: {log_dir}")
+     for change in saved_overrides:
+         logging.getLogger("omlx.cli").info(
+             "CLI flag changed a saved setting, it also applies to future runs: %s",
+@@ -393,13 +480,21 @@ def serve_command(args):
+     # normal startup runs ASGI lifespan before binding host/port, which means
+     # pinned models can be preloaded before a port conflict is detected.
+     bind_hosts = [h.strip() for h in settings.server.host.split(",") if h.strip()]
++    if worker:
++        # The front door owns the client addresses and announces them itself.
++        bind_hosts = []
+     # A secondary address such as a VPN IP can be missing until its link is up.
+     for h in bind_hosts[1:]:
+         if not _is_local_address(h):
+             print(f"Warning: skipping {h}, it is not assigned to any local interface")
+             bind_hosts.remove(h)
+-    tls_enabled = settings.tls.enabled
++    tls_enabled = settings.tls.enabled and not worker
+     http_hosts = ["127.0.0.1"] if tls_enabled else bind_hosts
++    if not worker:
++        front_door = _front_door_command(settings, http_hosts, bind_hosts)
++        if front_door:
++            sys.stdout.flush()
++            os.execv(front_door[0], front_door)
+     for h in http_hosts:
+         print(f"Binding server at http://{bracket_host(h)}:{settings.server.port}")
+     # uvicorn does not support "trace" — map to "debug" for its internal logging
+@@ -431,7 +526,15 @@ def serve_command(args):
+             sockets.append(extra_cfg.bind_socket())
+         return config, sockets
+ 
+-    uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)
++    if worker:
++        uvicorn_config, serve_sockets = _bind_worker_socket(
++            args.uds,
++            log_level=uvicorn_level,
++            access_log=show_access_log,
++            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
++        )
++    else:
++        uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)
+     https_config, https_sockets = None, []
+     if tls_enabled:
+         for h in bind_hosts:
+@@ -544,6 +647,7 @@ def serve_command(args):
+             scheduler_config=scheduler_config,
+             api_key=settings.auth.api_key,
+             global_settings=settings,
++            supervisor_pid=args.supervisor_pid if worker else None,
+         )
+         latest_transformers(settings.base_path).finish_boot()
+ 
+@@ -1501,6 +1605,13 @@ Example directory structure:
+         help="Serve the inference and admin APIs without the web UI. "
+         "Not saved to settings; same as OMLX_HEADLESS=1",
+     )
++    # Worker mode is how the native front door starts this server; `omlx serve`
++    # adds these flags itself when server.front_door is native.
++    serve_parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
++    serve_parser.add_argument("--uds", type=str, default=None, help=argparse.SUPPRESS)
++    serve_parser.add_argument(
++        "--supervisor-pid", type=int, default=None, help=argparse.SUPPRESS
++    )
+ 
+     # Launch command
+     launch_parser = subparsers.add_parser(
+@@ -1751,6 +1862,8 @@ Example directory structure:
+                     "--memory-guard off cannot be combined with "
+                     "--memory-guard-gb (a custom ceiling needs the guard on)"
+                 )
++            if args.worker and (args.uds is None or args.supervisor_pid is None):
++                parser.error("--worker requires --uds and --supervisor-pid")
+             serve_command(args)
+         elif args.command in {"start", "stop", "restart"}:
+             sys.exit(lifecycle_command(args))
+```
+
+- [ ] **Step 5: Run the tests**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_worker_mode.py -q`
+Expected: `17 passed`.
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_worker_mode.py tests/test_cli.py -q`
+Expected: `124 passed`.
+
+- [ ] **Step 6: Lint**
+
+Run: `black --check omlx/worker/peer_scope.py tests/test_worker_mode.py && ruff check omlx/worker/peer_scope.py tests/test_worker_mode.py`
+Expected: `2 files would be left unchanged.` and `All checks passed!`
+
+Run: `ruff check omlx/cli.py 2>&1 | grep -c -- '-->'`
+Expected: `5` (the same five findings as at the base commit; the change adds none).
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add omlx/worker/peer_scope.py omlx/cli.py tests/test_worker_mode.py
+git commit -m "feat: run the Python server as a worker behind the native front door
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 8: Through-front-door pytest plugin
+
+**Model:** sonnet
+**Chain:** front-door
+**Depends on:** 5, 7
+
+Design R2 and section 11: the existing HTTP tests are the gate for every route that is still Python. The plugin keeps the application under test inside the pytest process, so monkeypatches and mocks apply: a uvicorn server on a daemon thread serves a dispatcher ASGI app on a Unix socket, wrapped by Task 7's `WorkerConfig` (so `PeerScopeMiddleware` runs exactly as in production), and one `omlx-server` process per session (no worker command; Task 5) listens on `127.0.0.1:0` and forwards to that socket. The plugin patches `starlette.testclient.TestClient.__init__` (the class `fastapi.testclient` re-exports) so every client created during the session gets a transport that (1) makes that client's app and `app_state` the dispatcher's current target, (2) rewrites the request URL to the front door's address and sets `Host` to it, as a real client's would, and (3) sends the request with an `HTTPTransport` of the httpx flavour `TestClient` itself uses (`starlette.testclient.httpx`; that is `httpx2` with Starlette 1.10). Requests therefore travel TCP, the front door, the Unix socket and the middleware. The `Host` rewrite matters: with `Host: testserver` and a real server address, `is_local_origin` (`omlx/admin/auth.py`) would see a foreign host and seven MCP tests would answer 401.
+
+Documented exclusions (at most 5 allowed by E1) live in `EXCLUDED` and are marked `xfail(strict=True)` only when `--front-door` is given, so an exclusion that starts passing fails the run. There is one: `tests/test_api_auth.py::TestApiKeyLockout::test_key_endpoints_share_one_budget` expects HTTP key failures to share a lockout budget with a WebSocket check made for the fake host `testclient`; through the front door the HTTP peer is `127.0.0.1`, which the lockout treats as this machine and never budgets.
+
+**Files:**
+- Create: `tests/conformance/via_front_door.py`
+- Test: `tests/test_front_door_plugin.py`
+
+**Interfaces:**
+- Consumes: `omlx.worker.peer_scope.WorkerConfig` (Task 7); the binary `native/target/debug/omlx-server` (built from Task 5; it prints `Starting server at http://127.0.0.1:<port>` once the socket answers `GET /health`, and exits 0 on SIGTERM when it has no worker command).
+- Produces (used by Task 9): pytest plugin module `tests.conformance.via_front_door`, enabled with `-p tests.conformance.via_front_door --front-door <path to omlx-server>`; without `--front-door` it does nothing. `EXCLUDED: dict[str, str]` (node id to reason).
+
+- [ ] **Step 1: Build the binary the tests use**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo build -p omlx-server && ls -l target/debug/omlx-server`
+Expected: `Finished \`dev\` profile`, and the file exists.
+
+- [ ] **Step 2: Write the failing self-test**
+
+Create `tests/test_front_door_plugin.py`:
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+"""The via_front_door plugin sends TestClient traffic through a real omlx-server."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = ROOT / "native" / "target" / "debug" / "omlx-server"
+
+INNER = """
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+from fastapi.testclient import TestClient
+
+import omlx
+
+app = FastAPI()
+
+
+@app.get("/whoami")
+async def whoami(request: Request):
+    return {
+        "client": request.client.host,
+        "url": str(request.url),
+        "forged": request.headers.get("x-omlx-peer"),
+        "patched": getattr(omlx, "front_door_probe", None),
+    }
+
+
+@app.get("/_engine/v1/hello")
+async def engine():
+    return {"reached": True}
+
+
+@app.get("/stream")
+async def stream():
+    async def chunks():
+        for word in ("one", "two"):
+            yield f"data: {word}\\n\\n"
+
+    return StreamingResponse(chunks(), media_type="text/event-stream")
+
+
+def test_requests_cross_the_front_door(monkeypatch):
+    monkeypatch.setattr(omlx, "front_door_probe", "in-process", raising=False)
+    client = TestClient(app)
+    seen = client.get("/whoami", headers={"x-omlx-peer": "10.0.0.1:1"}).json()
+    assert seen["client"] == "127.0.0.1"
+    assert seen["url"].startswith("http://127.0.0.1:")
+    assert seen["forged"] is None
+    assert seen["patched"] == "in-process"
+    assert client.get("/_engine/v1/hello").status_code == 404
+
+
+def test_streams_arrive_whole():
+    with TestClient(app).stream("GET", "/stream") as response:
+        assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+        assert "".join(response.iter_text()) == "data: one\\n\\ndata: two\\n\\n"
+"""
+
+
+def test_testclient_requests_go_through_the_binary(tmp_path):
+    if not BINARY.is_file():
+        pytest.skip("build it first: cd native && cargo build -p omlx-server")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_inner.py").write_text(INNER)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            "-p",
+            "tests.conformance.via_front_door",
+            "--front-door",
+            str(BINARY),
+            "--rootdir",
+            str(tmp_path),
+            str(tests / "test_inner.py"),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout, result.stdout
+```
+
+- [ ] **Step 3: Run it to verify it fails**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_front_door_plugin.py -q`
+Expected: `1 failed`; the inner run's output in the assertion message contains `ModuleNotFoundError: No module named 'tests.conformance.via_front_door'`.
+
+- [ ] **Step 4: Write the plugin**
+
+Create `tests/conformance/via_front_door.py`:
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+"""Run TestClient-based suites through the native front door.
+
+Load with ``-p tests.conformance.via_front_door --front-door <omlx-server>``.
+The application under test stays in the pytest process: a uvicorn server in a
+thread serves it on a Unix socket, so monkeypatches and mocks still apply.
+Only ``omlx-server`` runs as a separate process, and every TestClient request
+travels client -> TCP -> omlx-server -> Unix socket -> application. The Host
+header names the front door, as a real client's would, so the URL the
+application sees agrees with the server address the front door reports.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import pytest
+import uvicorn
+from starlette import testclient
+from starlette.testclient import TestClient
+
+from omlx.worker.peer_scope import WorkerConfig
+
+_STARTED = "Starting server at http://"
+# The httpx flavour TestClient is built on (httpx2 for current Starlette).
+httpx = testclient.httpx
+
+
+# Tests that depend on a fact the front door changes on purpose: the peer address.
+EXCLUDED = {
+    "tests/test_api_auth.py::TestApiKeyLockout::test_key_endpoints_share_one_budget": (
+        "expects HTTP failures to share the lockout budget of the fake TestClient "
+        "host 'testclient'; through the front door the peer is 127.0.0.1, a "
+        "loopback client the lockout never budgets"
+    ),
+}
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--front-door",
+        metavar="BINARY",
+        default=None,
+        help="send every TestClient request through this omlx-server binary",
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--front-door") is None:
+        return
+    for item in items:
+        reason = EXCLUDED.get(item.nodeid)
+        if reason is not None:
+            item.add_marker(pytest.mark.xfail(reason=reason, strict=True))
+
+
+class _Dispatcher:
+    """ASGI app that hands each request to the app of the TestClient that sent it."""
+
+    def __init__(self):
+        self.app = None
+        self.state = {}
+
+    async def __call__(self, scope, receive, send):
+        if self.app is None:
+            await send({"type": "http.response.start", "status": 503, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        scope = {**scope, "state": self.state.copy()}
+        await self.app(scope, receive, send)
+
+
+class _FrontDoorTransport(httpx.BaseTransport):
+    """Sends a TestClient's requests to the front door instead of into the app."""
+
+    def __init__(self, client: TestClient, door: _FrontDoor):
+        self._client = client
+        self._door = door
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self._door.dispatcher.app = self._client.app
+        self._door.dispatcher.state = self._client.app_state
+        request.url = request.url.copy_with(
+            scheme="http", host=self._door.host, port=self._door.port
+        )
+        request.headers["host"] = request.url.netloc.decode("ascii")
+        return self._door.transport.handle_request(request)
+
+    def close(self) -> None:
+        pass
+
+
+class _FrontDoor:
+    """The uvicorn thread and the omlx-server process of one pytest session."""
+
+    def __init__(self, binary: str):
+        self._directory = tempfile.TemporaryDirectory(prefix="omlx-fd-")
+        socket = str(Path(self._directory.name) / "pyhost.sock")
+        self.dispatcher = _Dispatcher()
+        config = WorkerConfig(
+            self.dispatcher, uds=socket, lifespan="off", log_level="warning"
+        )
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(
+            target=self._server.run, name="omlx-fd-pyhost", daemon=True
+        )
+        self._thread.start()
+        self._process = subprocess.Popen(
+            [binary, "--listen", "127.0.0.1:0", "--upstream-uds", socket],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for line in self._process.stdout:
+            if line.startswith(_STARTED):
+                address = line.removeprefix(_STARTED).strip()
+                break
+        else:
+            raise RuntimeError(f"{binary} exited with {self._process.wait()}")
+        self.host, port = address.rsplit(":", 1)
+        self.port = int(port)
+        self.transport = httpx.HTTPTransport()
+
+    def close(self) -> None:
+        self.transport.close()
+        self._process.terminate()
+        self._process.wait()
+        self._server.should_exit = True
+        self._thread.join()
+        self._directory.cleanup()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _front_door(request):
+    binary = request.config.getoption("--front-door")
+    if binary is None:
+        yield None
+        return
+    door = _FrontDoor(binary)
+    original = TestClient.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._transport = _FrontDoorTransport(self, door)
+
+    TestClient.__init__ = init
+    try:
+        yield door
+    finally:
+        TestClient.__init__ = original
+        door.close()
+```
+
+- [ ] **Step 5: Run the self-test**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 tests/test_front_door_plugin.py -q`
+Expected: `1 passed`.
+
+- [ ] **Step 6: Run the four R2 files directly and through the front door**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 -q tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py 2>&1 | grep -E 'passed|failed'`
+Expected: `288 passed, 3 skipped`.
+
+Run: `python -m pytest -p no:cacheprovider -n 0 -q -p tests.conformance.via_front_door --front-door native/target/debug/omlx-server tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py 2>&1 | grep -E 'passed|failed'`
+Expected: `287 passed, 3 skipped, 1 xfailed`.
+
+- [ ] **Step 7: Lint**
+
+Run: `black --check tests/conformance/via_front_door.py tests/test_front_door_plugin.py && ruff check tests/conformance/via_front_door.py tests/test_front_door_plugin.py`
+Expected: `2 files would be left unchanged.` and `All checks passed!`
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add tests/conformance/via_front_door.py tests/test_front_door_plugin.py
+git commit -m "test: add pytest plugin that runs TestClient suites through the front door
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 9: Exit check
+
+**Model:** sonnet
+**Chain:** exit
+**Depends on:** 1, 2, 3, 4, 5, 6, 7, 8 (runs after all tracks are merged)
+
+Runs the exit criteria of track A from `.superpowers/tracks.md`: E1 (the four files of R2 pass through the front door as they pass directly, at most 5 documented exclusions) and the abort path of E3 (a client closing mid-stream closes the upstream connection). The E3 latency numbers need a real engine and belong to track F; the live check below records the `kill -9` timing as information. Results go to `.superpowers/sdd/front-door/exit.md` (git-excluded); nothing is committed unless a step fails and the fix belongs to an earlier task, in which case fix it there with a `fix:` commit and rerun this task.
+
+**Files:**
+- Create: `.superpowers/sdd/front-door/e2e.sh` (scratch, not committed)
+- Create: `.superpowers/sdd/front-door/exit.md` (scratch, not committed)
+
+**Interfaces:**
+- Consumes: everything Tasks 1 to 8 produce; the `omlx-server` CLI and output lines (Task 5); `omlx serve` with `server.front_door = "native"` (Tasks 6, 7); the plugin `tests.conformance.via_front_door` (Task 8).
+- Produces: the exit record.
+
+- [ ] **Step 1: Rust crate is clean and green**
+
+Run: `cd native && cargo fmt -p omlx-server --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-server --all-targets -- -D warnings && CARGO_BUILD_JOBS=2 cargo test -p omlx-server 2>&1 | grep 'test result'`
+Expected: no fmt output, no clippy warnings, and the result lines `10 passed` (lib), `0 passed` (bin), `9 passed` (proxy), `6 passed` (supervisor), `4 passed` (tunnel), `0 passed` (doc), all with `0 failed`.
+
+Run: `grep -rn 'unsafe' native/crates/omlx-server/src`
+Expected: exactly one hit, in `supervisor.rs` (`unsafe { signal::signal(signal, SigHandler::SigDfl) }`).
+
+- [ ] **Step 2: Track-owned Python tests**
+
+Run: `python -m pytest -p no:cacheprovider -n 0 -q tests/test_front_door_routes.py tests/test_front_door_setting.py tests/test_worker_mode.py tests/test_front_door_plugin.py 2>&1 | grep -E 'passed|failed'`
+Expected: `28 passed` (2 + 8 + 17 + 1). `tests/test_front_door_plugin.py` needs `native/target/debug/omlx-server`, which Step 1 built.
+
+- [ ] **Step 3: E1**
+
+Run directly:
+
+```bash
+python -m pytest -p no:cacheprovider -n 0 -q tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py 2>&1 | grep -E 'passed|failed'
+```
+
+Expected: `288 passed, 3 skipped`.
+
+Run through the front door:
+
+```bash
+python -m pytest -p no:cacheprovider -n 0 -q -rx -p tests.conformance.via_front_door --front-door native/target/debug/omlx-server tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py 2>&1 | grep -E 'XFAIL|passed|failed'
+```
+
+Expected: one line `XFAIL tests/test_api_auth.py::TestApiKeyLockout::test_key_endpoints_share_one_budget - expects HTTP failures ...` and `287 passed, 3 skipped, 1 xfailed`. E1 holds: every test that passes directly passes through the front door except one documented exclusion (limit 5). If other tracks' merges changed these files, the direct and the through counts must still differ only by the `EXCLUDED` entries.
+
+- [ ] **Step 4: Abort path of E3**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-server --test proxy closing_ 2>&1 | grep 'test result'`
+Expected: `test result: ok. 2 passed; 0 failed` (`closing_the_client_mid_stream_closes_the_host_connection`, `closing_the_client_before_the_answer_closes_the_host_connection`).
+
+- [ ] **Step 5: Live check of `omlx serve` behind the native front door**
+
+Build the release binary: `cd native && CARGO_BUILD_JOBS=2 cargo build --release -p omlx-server`.
+
+Create `.superpowers/sdd/front-door/e2e.sh` with this content and run `bash .superpowers/sdd/front-door/e2e.sh` from the worktree root with the reference environment active (`HF_HUB_OFFLINE=1` keeps the server from reaching huggingface.co, which is blocked here):
+
+```bash
+#!/usr/bin/env bash
+# Live check: omlx serve behind the native front door. Run from the worktree root.
+set -u
+export HF_HUB_OFFLINE=1
+base=$(mktemp -d)
+echo '{"server": {"front_door": "native"}}' > "$base/settings.json"
+export PATH="$PWD/native/target/release:$PATH"
+python -m omlx.cli serve --base-path "$base" --port 18433 > "$base/out.txt" 2>&1 &
+door=$!
+for _ in $(seq 600); do grep -q 'Starting server at http://127.0.0.1:18433' "$base/out.txt" && break; sleep 0.1; done
+grep -E '^(Binding|Starting) server' "$base/out.txt"
+echo "front door: $(cat /proc/$door/comm)"
+worker=$(pgrep -P "$door")
+echo "health pid is front door: $(curl -s 127.0.0.1:18433/health | python -c 'import json,sys; print(json.load(sys.stdin)["pid"])' | grep -qx "$door" && echo yes || echo no)"
+echo "engine path: $(curl -s -o /dev/null -w '%{http_code}' 127.0.0.1:18433/_engine/v1/hello)"
+echo "socket mode: $(stat -c %a "$base/run/pyhost-18433.sock"), run dir mode: $(stat -c %a "$base/run")"
+start=$(date +%s%N)
+kill -9 "$door"
+while kill -0 "$worker" 2>/dev/null && ! grep -q '^State:.*Z' "/proc/$worker/status" 2>/dev/null; do sleep 0.01; done
+echo "worker gone after kill -9: $(( ($(date +%s%N) - start) / 1000000 )) ms"
+python -m omlx.cli serve --base-path "$base" --port 18433 > "$base/out2.txt" 2>&1 &
+door=$!
+for _ in $(seq 600); do grep -q 'Starting server at' "$base/out2.txt" && break; sleep 0.1; done
+kill -TERM "$door"
+wait "$door"
+echo "exit code after SIGTERM: $?"
+```
+
+Expected output (the ms value varies; the `Killed` line is bash reporting the `kill -9`):
+
+```
+Binding server at http://127.0.0.1:18433
+Starting server at http://127.0.0.1:18433
+front door: omlx-server
+health pid is front door: yes
+engine path: 404
+socket mode: 600, run dir mode: 700
+... Killed                  python -m omlx.cli serve --base-path "$base" --port 18433 > "$base/out.txt" 2>&1
+worker gone after kill -9: <under 2000> ms
+exit code after SIGTERM: 143
+```
+
+`exit code after SIGTERM: 143` matches the Python server without a front door: uvicorn re-raises SIGTERM after its graceful shutdown, and the front door exits the way its worker did. On this machine the `kill -9` value measured 87 ms.
+
+- [ ] **Step 6: The rest of the Python suite is unchanged**
+
+Run: `python -m pytest -p no:cacheprovider -n 4 -q tests apps/omlx-web/tests 2>&1 | grep -E '^(FAILED|ERROR)|passed|failed' > .superpowers/sdd/front-door/full.txt; tail -1 .superpowers/sdd/front-door/full.txt`
+Expected: FULL_SUITE_EXPECTATION
+
+- [ ] **Step 7: Record the result**
+
+Write `.superpowers/sdd/front-door/exit.md` with: the commit hash tested (`git rev-parse HEAD`), the outputs of Steps 1 to 6, the E1 counts (direct `288 passed, 3 skipped`; through `287 passed, 3 skipped, 1 xfailed`; exclusions 1 of 5 with the reason from `EXCLUDED`), and the `kill -9` timing. Do not commit it.
