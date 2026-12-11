@@ -251,3 +251,34 @@ fn an_extra_delta_in_a_stream_event_is_a_difference() {
         ]
     );
 }
+
+fn sse_bytes(body: &[u8]) -> RecordedResponse {
+    RecordedResponse {
+        status: 200,
+        headers: vec![(
+            "content-type".to_owned(),
+            "text/event-stream; charset=utf-8".to_owned(),
+        )],
+        payload: Payload::from_bytes(body),
+        complete: true,
+    }
+}
+
+#[test]
+fn streams_that_differ_only_in_invalid_utf8_differ() {
+    let golden = sse_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"\xff\"}}]}\n\n");
+    let actual = sse_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"\xfe\"}}]}\n\n");
+    assert_eq!(
+        diff(CHAT, &golden, &actual),
+        [
+            "stream: golden is not valid UTF-8 from byte 39",
+            "stream: actual is not valid UTF-8 from byte 39",
+        ]
+    );
+    assert_eq!(diff(CHAT, &golden, &golden), Vec::<String>::new());
+    let valid = sse(&chunk("a", "x"));
+    assert_eq!(
+        diff(CHAT, &valid, &actual),
+        ["stream: actual is not valid UTF-8 from byte 39"]
+    );
+}

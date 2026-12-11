@@ -192,6 +192,24 @@ fn delta_difference(golden: &[(String, String)], actual: &[(String, String)]) ->
 }
 
 fn compare_streams(selection: &Selection<'_>, golden: &[u8], actual: &[u8], out: &mut Vec<String>) {
+    // The parser replaces invalid UTF-8 with U+FFFD, so such bodies are compared as bytes.
+    if golden != actual {
+        let invalid: Vec<String> = [("golden", golden), ("actual", actual)]
+            .into_iter()
+            .filter_map(|(side, body)| {
+                std::str::from_utf8(body).err().map(|error| {
+                    format!(
+                        "stream: {side} is not valid UTF-8 from byte {}",
+                        error.valid_up_to()
+                    )
+                })
+            })
+            .collect();
+        if !invalid.is_empty() {
+            out.extend(invalid);
+            return;
+        }
+    }
     let golden = stream_events(golden, selection);
     let actual = stream_events(actual, selection);
     for (index, (want, got)) in golden.iter().zip(&actual).enumerate() {
