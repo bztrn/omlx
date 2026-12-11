@@ -51,6 +51,9 @@ app:
 
 # Build the native front door and install it next to the Python interpreter, where
 # `omlx serve` looks for it when server.front_door is native. Needs a Rust toolchain.
+# The new file is renamed over the old one: macOS kills a signed binary rewritten in place.
 native:
 	cd native && cargo build --release -p omlx-server
-	cp native/target/release/omlx-server "$$($(PYTHON) -c 'import pathlib, sys; print(pathlib.Path(sys.executable).parent)')/omlx-server"
+	bin="$$($(PYTHON) -c 'import pathlib, sys; print(pathlib.Path(sys.executable).parent)')" && \
+	install -m 0755 native/target/release/omlx-server "$$bin/omlx-server.tmp" && \
+	mv -f "$$bin/omlx-server.tmp" "$$bin/omlx-server"

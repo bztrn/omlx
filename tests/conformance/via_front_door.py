@@ -5,13 +5,17 @@ Load with ``-p tests.conformance.via_front_door --front-door <omlx-server>``.
 The application under test stays in the pytest process: a uvicorn server in a
 thread serves it on a Unix socket, so monkeypatches and mocks still apply.
 Only ``omlx-server`` runs as a separate process, and every TestClient request
-travels client -> TCP -> omlx-server -> Unix socket -> application. The Host
-header names the front door, as a real client's would, so the URL the
-application sees agrees with the server address the front door reports.
+travels client -> TCP -> omlx-server -> Unix socket -> application. A copy of
+each request goes to the front door, without a client timeout, so the cookie
+jar keeps the test's own URL. A Host header the test sets is kept; otherwise
+Host names the front door, so it agrees with the server address the front door
+reports, as it agrees with the test server's address when sent directly. A
+request the front door cannot carry as the test states it fails the test.
 """
 
 from __future__ import annotations
 
+import inspect
 import subprocess
 import tempfile
 import threading
@@ -25,6 +29,7 @@ from starlette.testclient import TestClient
 from omlx.worker.peer_scope import WorkerConfig
 
 _STARTED = "Starting server at http://"
+_NO_TIMEOUT = {"connect": None, "read": None, "write": None, "pool": None}
 # The httpx flavour TestClient is built on (httpx2 for current Starlette).
 httpx = testclient.httpx
 
@@ -73,21 +78,39 @@ class _Dispatcher:
         await self.app(scope, receive, send)
 
 
+def _refuse(what: str) -> None:
+    pytest.fail(f"the front-door plugin cannot represent {what}", pytrace=False)
+
+
 class _FrontDoorTransport(httpx.BaseTransport):
     """Sends a TestClient's requests to the front door instead of into the app."""
 
-    def __init__(self, client: TestClient, door: _FrontDoor):
+    def __init__(self, client: TestClient, door: _FrontDoor, client_given: bool):
         self._client = client
         self._door = door
+        self._client_given = client_given
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.scheme in ("ws", "wss"):
+            _refuse("websocket_connect: TestClient cannot open a real WebSocket")
+        if request.url.scheme == "https":
+            _refuse("an https request: the front door is reached over plain HTTP")
+        if self._client_given:
+            _refuse("TestClient(client=...): the peer is the front door's connection")
         self._door.dispatcher.app = self._client.app
         self._door.dispatcher.state = self._client.app_state
-        request.url = request.url.copy_with(
-            scheme="http", host=self._door.host, port=self._door.port
+        url = request.url.copy_with(host=self._door.host, port=self._door.port)
+        headers = request.headers.copy()
+        if headers["host"] == request.url.netloc.decode("ascii"):
+            headers["host"] = url.netloc.decode("ascii")
+        forwarded = httpx.Request(
+            request.method,
+            url,
+            headers=headers,
+            stream=request.stream,
+            extensions={**request.extensions, "timeout": _NO_TIMEOUT},
         )
-        request.headers["host"] = request.url.netloc.decode("ascii")
-        return self._door.transport.handle_request(request)
+        return self._door.transport.handle_request(forwarded)
 
     def close(self) -> None:
         pass
@@ -140,10 +163,12 @@ def _front_door(request):
         return
     door = _FrontDoor(binary)
     original = TestClient.__init__
+    signature = inspect.signature(original)
 
     def init(self, *args, **kwargs):
         original(self, *args, **kwargs)
-        self._transport = _FrontDoorTransport(self, door)
+        given = "client" in signature.bind(self, *args, **kwargs).arguments
+        self._transport = _FrontDoorTransport(self, door, given)
 
     TestClient.__init__ = init
     try:

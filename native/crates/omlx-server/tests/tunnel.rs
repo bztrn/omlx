@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{Message as HostMessage, WebSocketUpgrade};
@@ -12,15 +13,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use omlx_server::routes::BUILTIN;
+use omlx_server::serve::Timeouts;
 use omlx_server::tls::{self, TlsError};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-use common::{door, host, read_answer};
+use common::{PATIENCE, door, door_with, host, read_answer, read_until};
 
 fn scheme(headers: &HeaderMap) -> String {
     headers["x-omlx-scheme"].to_str().unwrap().to_owned()
@@ -71,6 +73,64 @@ async fn a_websocket_is_tunnelled_both_ways() {
     socket.close(None).await.unwrap();
     assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
     assert!(socket.next().await.is_none());
+}
+
+/// A raw tunnel through the front door: the client's stream after the 101 head, the
+/// host's stream after it sent the 101, and the directory that holds the host's socket.
+async fn raw_tunnel() -> (TcpStream, UnixStream, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("host.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let address = door(&socket, BUILTIN, None).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            b"GET /v1/realtime HTTP/1.1\r\nhost: testserver\r\n\
+              connection: upgrade\r\nupgrade: websocket\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let (mut host, _) = listener.accept().await.unwrap();
+    let mut request = String::new();
+    read_until(&mut host, &mut request, "\r\n\r\n").await;
+    host.write_all(
+        b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut head = String::new();
+    read_until(&mut client, &mut head, "\r\n\r\n").await;
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head:?}");
+    assert!(head.ends_with("\r\n\r\n"), "{head:?}");
+    (client, host, directory)
+}
+
+/// Read what is left of `stream` until the front door closes it.
+async fn rest<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
+    let mut received = Vec::new();
+    tokio::time::timeout(PATIENCE, stream.read_to_end(&mut received))
+        .await
+        .expect("the front door kept the tunnel open")
+        .unwrap();
+    String::from_utf8(received).unwrap()
+}
+
+#[tokio::test]
+async fn a_host_that_ends_the_tunnel_closes_the_silent_client() {
+    let (mut client, mut host, _directory) = raw_tunnel().await;
+    host.write_all(b"bye").await.unwrap();
+    host.shutdown().await.unwrap();
+    assert_eq!(rest(&mut client).await, "bye");
+    assert_eq!(rest(&mut host).await, "");
+}
+
+#[tokio::test]
+async fn a_client_that_ends_the_tunnel_closes_the_silent_host() {
+    let (mut client, mut host, _directory) = raw_tunnel().await;
+    client.write_all(b"bye").await.unwrap();
+    client.shutdown().await.unwrap();
+    assert_eq!(rest(&mut host).await, "bye");
+    assert_eq!(rest(&mut client).await, "");
 }
 
 #[tokio::test]
@@ -140,4 +200,26 @@ async fn unusable_tls_files_are_named() {
         tls::acceptor(&certificate, &key),
         Err(TlsError::Identity(_))
     ));
+}
+
+#[tokio::test]
+async fn a_tls_client_without_a_hello_is_closed_after_the_handshake_timeout() {
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let (certificate, key) = (
+        directory.path().join("cert.pem"),
+        directory.path().join("key.pem"),
+    );
+    std::fs::write(&certificate, identity.cert.pem()).unwrap();
+    std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
+    let acceptor = tls::acceptor(&certificate, &key).unwrap();
+
+    let host = host(Router::new());
+    let timeouts = Timeouts {
+        tls_handshake: Duration::from_millis(200),
+        ..Timeouts::default()
+    };
+    let address = door_with(&host.socket, BUILTIN, Some(acceptor), timeouts).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    assert_eq!(rest(&mut stream).await, "");
 }

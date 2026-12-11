@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HOST, HeaderValue};
@@ -16,18 +17,24 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
+use tracing::debug;
 
 use crate::headers::{self, PeerInfo};
 
 /// The body of every response the front door writes.
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
+/// How long one health probe may take, from connect to the response head.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// An engine host that speaks HTTP/1.1 on a Unix socket.
 #[derive(Clone, Debug)]
 pub struct Upstream {
     socket: Arc<Path>,
+    health_timeout: Duration,
 }
 
 /// Closes the upstream connection when the request it carries is dropped.
@@ -71,12 +78,19 @@ impl Upstream {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: Arc::from(socket.into()),
+            health_timeout: HEALTH_TIMEOUT,
         }
     }
 
-    /// Forward one request and stream the answer back. Each request gets its own
-    /// connection, which closes as soon as the client goes away, so the engine
-    /// host sees the disconnect.
+    /// Bound each health probe by `limit` instead of [`HEALTH_TIMEOUT`].
+    pub fn with_health_timeout(mut self, limit: Duration) -> Self {
+        self.health_timeout = limit;
+        self
+    }
+
+    /// Forward one request, whose target is in origin form, and stream the answer
+    /// back. Each request gets its own connection, which closes as soon as the client
+    /// goes away, so the engine host sees the disconnect.
     pub async fn forward(
         &self,
         mut request: Request<Incoming>,
@@ -84,7 +98,6 @@ impl Upstream {
     ) -> Response<ProxyBody> {
         let upgrade =
             headers::is_upgrade(request.headers()).then(|| hyper::upgrade::on(&mut request));
-        *request.uri_mut() = origin_form(request.uri());
         headers::prepare_request(request.headers_mut(), &info);
 
         let Ok((mut sender, connection)) = self.connect().await else {
@@ -101,9 +114,7 @@ impl Upstream {
             tokio::spawn(async move {
                 let _connection = connection;
                 if let (Ok(client), Ok(host)) = tokio::join!(client, host) {
-                    let (mut client, mut host) = (TokioIo::new(client), TokioIo::new(host));
-                    // Either side closing ends the tunnel; there is nobody to report an error to.
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut host).await;
+                    tunnel(TokioIo::new(client), TokioIo::new(host)).await;
                 }
             });
             return response.map(|_| empty());
@@ -112,20 +123,31 @@ impl Upstream {
         response.map(|body| Tied { body, connection }.boxed())
     }
 
-    /// Whether the engine host answers `GET /health`, with any status.
+    /// Whether the engine host answers `GET /health`, with any status, within the
+    /// health timeout. A listener that accepts and never answers counts as no answer.
     pub async fn answers_health(&self) -> bool {
-        let Ok((mut sender, _connection)) = self.connect::<Empty<Bytes>>().await else {
-            return false;
-        };
+        match tokio::time::timeout(self.health_timeout, self.probe_health()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                debug!(%error, "health probe failed");
+                false
+            }
+            Err(_) => {
+                debug!(limit = ?self.health_timeout, "health probe timed out");
+                false
+            }
+        }
+    }
+
+    async fn probe_health(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (mut sender, _connection) = self.connect::<Empty<Bytes>>().await?;
         let request = Request::builder()
             .method(Method::GET)
             .uri("/health")
             .header(HOST, "omlx-server")
-            .body(Empty::new());
-        match request {
-            Ok(request) => sender.send_request(request).await.is_ok(),
-            Err(_) => false,
-        }
+            .body(Empty::new())?;
+        sender.send_request(request).await?;
+        Ok(())
     }
 
     async fn connect<B>(
@@ -146,10 +168,37 @@ impl Upstream {
     }
 }
 
-fn origin_form(uri: &Uri) -> Uri {
-    uri.path_and_query()
+async fn tunnel<C, H>(client: C, host: H)
+where
+    C: AsyncRead + AsyncWrite,
+    H: AsyncRead + AsyncWrite,
+{
+    // The first side to end closes both, once what was read from it is delivered.
+    // There is nobody to report an error to.
+    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+    let (mut host_reader, mut host_writer) = tokio::io::split(host);
+    tokio::select! {
+        _ = tokio::io::copy(&mut host_reader, &mut client_writer) => {
+            let _ = client_writer.shutdown().await;
+        }
+        _ = tokio::io::copy(&mut client_reader, &mut host_writer) => {
+            let _ = host_writer.shutdown().await;
+        }
+    }
+}
+
+/// The request target in origin form: an absolute-form target loses its scheme and
+/// authority. `None` for a target that has no origin form, such as the authority form
+/// of CONNECT or the asterisk form.
+pub fn origin_form(uri: &Uri) -> Option<Uri> {
+    let target = uri.path_and_query();
+    if uri.scheme().is_some() {
+        let path = target.and_then(|target| Uri::try_from(target.as_str()).ok());
+        return Some(path.unwrap_or_else(|| Uri::from_static("/")));
+    }
+    target
+        .filter(|target| target.as_str().starts_with('/'))
         .and_then(|target| Uri::try_from(target.as_str()).ok())
-        .unwrap_or_else(|| Uri::from_static("/"))
 }
 
 fn empty() -> ProxyBody {

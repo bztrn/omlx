@@ -8,6 +8,7 @@ use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -16,12 +17,17 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{AppendHeaders, IntoResponse};
 use axum::routing::{any, get};
 use futures_util::stream;
+use omlx_server::proxy::Upstream;
 use omlx_server::routes::{BUILTIN, Owner, RouteGroup, RouteRule};
-use tokio::io::AsyncWriteExt;
+use omlx_server::serve::{self, FrontDoor, Timeouts};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, oneshot};
 
-use common::{PATIENCE, door, host, read_answer, read_until};
+use common::{PATIENCE, door, door_with, host, read_answer, read_until};
+
+const SHORT: Duration = Duration::from_millis(200);
+const LONG: Duration = Duration::from_secs(600);
 
 struct Dropped(Option<oneshot::Sender<()>>);
 
@@ -72,6 +78,33 @@ fn app() -> Router {
         .route("/teapot", get(teapot))
         .route("/echo", any(echo))
         .route("/headers", get(headers))
+}
+
+fn paced_app() -> Router {
+    Router::new()
+        .route("/health", get(|| async { "up" }))
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(SHORT * 3).await;
+                "late"
+            }),
+        )
+        .route(
+            "/stream",
+            get(|| async {
+                Body::from_stream(stream::unfold(0u8, |step| async move {
+                    match step {
+                        0 => Some((Ok::<_, Infallible>(Bytes::from_static(b"data: one\n\n")), 1)),
+                        1 => {
+                            tokio::time::sleep(SHORT * 3).await;
+                            Some((Ok(Bytes::from_static(b"data: two\n\n")), 2))
+                        }
+                        _ => None,
+                    }
+                }))
+            }),
+        )
 }
 
 async fn send(address: SocketAddr, request: &str) -> TcpStream {
@@ -294,4 +327,160 @@ async fn closing_the_client_before_the_answer_closes_the_host_connection() {
         .await
         .expect("the host never saw the disconnect")
         .unwrap();
+}
+
+/// Wait for the front door to close `stream`; the bytes read before the end are returned.
+async fn closed(stream: &mut TcpStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    tokio::time::timeout(PATIENCE, stream.read_to_end(&mut received))
+        .await
+        .expect("the front door kept the connection open")
+        .unwrap();
+    received
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_closed_after_the_keep_alive_timeout() {
+    let host = host(paced_app());
+    let timeouts = Timeouts {
+        header_read: LONG,
+        keep_alive: SHORT,
+        tls_handshake: LONG,
+    };
+    let address = door_with(&host.socket, BUILTIN, None, timeouts).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nhost: testserver\r\n\r\n")
+        .await
+        .unwrap();
+    let answer = read_answer(&mut stream).await;
+    assert_eq!((answer.status, answer.body.as_str()), (200, "up"));
+    assert_eq!(closed(&mut stream).await, b"");
+}
+
+#[tokio::test]
+async fn a_client_that_sends_nothing_is_closed_after_the_header_timeout() {
+    let host = host(paced_app());
+    let timeouts = Timeouts {
+        header_read: SHORT,
+        keep_alive: LONG,
+        tls_handshake: LONG,
+    };
+    let address = door_with(&host.socket, BUILTIN, None, timeouts).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    assert_eq!(closed(&mut stream).await, b"");
+}
+
+#[tokio::test]
+async fn a_request_in_flight_is_never_idle() {
+    let host = host(paced_app());
+    let timeouts = Timeouts {
+        header_read: LONG,
+        keep_alive: SHORT,
+        tls_handshake: LONG,
+    };
+    let address = door_with(&host.socket, BUILTIN, None, timeouts).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET /slow HTTP/1.1\r\nhost: testserver\r\n\r\n")
+        .await
+        .unwrap();
+    let answer = read_answer(&mut stream).await;
+    assert_eq!((answer.status, answer.body.as_str()), (200, "late"));
+
+    stream
+        .write_all(b"GET /stream HTTP/1.1\r\nhost: testserver\r\n\r\n")
+        .await
+        .unwrap();
+    let mut text = String::new();
+    read_until(&mut stream, &mut text, "0\r\n\r\n").await;
+    let (_, body) = text.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        body,
+        "B\r\ndata: one\n\n\r\nB\r\ndata: two\n\n\r\n0\r\n\r\n"
+    );
+}
+
+#[tokio::test]
+async fn a_health_probe_gives_up_on_a_silent_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("host.sock");
+    let silent = tokio::net::UnixListener::bind(&socket).unwrap();
+    let upstream = Upstream::new(&socket).with_health_timeout(Duration::from_millis(100));
+    let probe = tokio::spawn(async move { upstream.answers_health().await });
+    let (_held, _) = silent.accept().await.unwrap();
+    let answered = tokio::time::timeout(PATIENCE, probe)
+        .await
+        .expect("the probe waited on the silent socket")
+        .unwrap();
+    assert!(!answered);
+}
+
+#[tokio::test]
+async fn a_target_not_in_origin_form_is_refused_without_forwarding() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let host = host(Router::new().fallback(move |request: Request| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        echo(request)
+    }));
+    let address = door(&host.socket, BUILTIN, None).await;
+    for request in [
+        "CONNECT evil.test:443 HTTP/1.1\r\nhost: evil.test:443\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nhost: testserver\r\n\r\n",
+    ] {
+        let answer = read_answer(&mut send(address, request).await).await;
+        assert_eq!(
+            (answer.status, answer.body.as_str()),
+            (400, "{\"detail\":\"Bad Request\"}"),
+            "{request}"
+        );
+        assert_eq!(answer.header("content-type"), ["application/json"]);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let absolute = "GET http://example.test/echo?q=1 HTTP/1.1\r\nhost: example.test\r\n\r\n";
+    let answer = read_answer(&mut send(address, absolute).await).await;
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (200, "GET /echo?q=1 HTTP/1.1\n")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn peer_headers_on_a_dual_stack_listener_match_the_python_server() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: this machine has no IPv6 loopback");
+        return;
+    }
+    let host = host(app());
+    let listener = serve::bind("[::]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let front = Arc::new(FrontDoor::new(Upstream::new(&host.socket), BUILTIN));
+    tokio::spawn(serve::accept(listener, None, front));
+    // uvicorn on [::] reports these hosts for the client and the server of the
+    // connection: getnameinfo text of the accepted socket's addresses.
+    for (target, text) in [("127.0.0.1", "::ffff:127.0.0.1"), ("[::1]", "::1")] {
+        let mut stream = send(
+            format!("{target}:{port}").parse().unwrap(),
+            "GET /headers HTTP/1.1\r\nhost: testserver\r\n\r\n",
+        )
+        .await;
+        let client = stream.local_addr().unwrap().port();
+        let answer = read_answer(&mut stream).await;
+        let lines: Vec<&str> = answer
+            .body
+            .lines()
+            .filter(|line| line.starts_with("x-omlx-local") || line.starts_with("x-omlx-peer"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("x-omlx-local: [{text}]:{port}"),
+                format!("x-omlx-peer: [{text}]:{client}"),
+            ],
+            "{target}"
+        );
+    }
 }
