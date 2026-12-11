@@ -166,30 +166,42 @@ fn stream_events(body: &[u8], selection: &Selection<'_>) -> Vec<StreamEvent> {
     events
 }
 
+fn delta_difference(golden: &[(String, String)], actual: &[(String, String)]) -> Option<String> {
+    let want: BTreeMap<&str, &str> = golden
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let got: BTreeMap<&str, &str> = actual
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let pointers: std::collections::BTreeSet<&str> =
+        want.keys().chain(got.keys()).copied().collect();
+    pointers
+        .into_iter()
+        .find_map(|pointer| match (want.get(pointer), got.get(pointer)) {
+            (Some(a), Some(b)) if a == b => None,
+            (Some(a), Some(b)) => Some(format!(
+                "text at {pointer} golden {:?} != actual {:?}",
+                shorten(a),
+                shorten(b)
+            )),
+            (Some(_), None) => Some(format!("text at {pointer}: missing in actual")),
+            _ => Some(format!("text at {pointer}: missing in golden")),
+        })
+}
+
 fn compare_streams(selection: &Selection<'_>, golden: &[u8], actual: &[u8], out: &mut Vec<String>) {
     let golden = stream_events(golden, selection);
     let actual = stream_events(actual, selection);
     for (index, (want, got)) in golden.iter().zip(&actual).enumerate() {
-        let difference = if want.name != got.name {
-            Some(format!(
+        let differences: Vec<String> = if want.name != got.name {
+            vec![format!(
                 "event name golden {} != actual {}",
                 want.name, got.name
-            ))
-        } else if want.deltas != got.deltas {
-            want.deltas
-                .iter()
-                .zip(&got.deltas)
-                .find(|(a, b)| a != b)
-                .map(|(a, b)| {
-                    format!(
-                        "text at {} golden {:?} != actual {:?}",
-                        a.0,
-                        shorten(&a.1),
-                        shorten(&b.1)
-                    )
-                })
+            )]
         } else {
-            match (&want.json, &got.json) {
+            let skeleton = match (&want.json, &got.json) {
                 (Some(a), Some(b)) => json_difference(a, b),
                 _ if want.skeleton == got.skeleton => None,
                 _ => Some(format!(
@@ -197,13 +209,19 @@ fn compare_streams(selection: &Selection<'_>, golden: &[u8], actual: &[u8], out:
                     shorten(&want.skeleton),
                     shorten(&got.skeleton)
                 )),
-            }
+            };
+            delta_difference(&want.deltas, &got.deltas)
+                .into_iter()
+                .chain(skeleton)
+                .collect()
         };
-        if let Some(difference) = difference {
-            out.push(format!(
-                "stream event {index} ({}): {difference}",
-                want.name
-            ));
+        if !differences.is_empty() {
+            for difference in differences {
+                out.push(format!(
+                    "stream event {index} ({}): {difference}",
+                    want.name
+                ));
+            }
             return;
         }
     }

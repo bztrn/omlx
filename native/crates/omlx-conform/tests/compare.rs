@@ -205,3 +205,49 @@ fn structural_stream_events_must_match() {
         ["stream event 0 (ping): event name golden ping != actual pong"]
     );
 }
+
+#[test]
+fn a_stream_event_without_the_golden_delta_is_a_difference() {
+    let golden = sse(concat!(
+        "data: {\"id\":\"a\",\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n",
+        "data: [DONE]\n\n"
+    ));
+    let actual = sse(concat!(
+        "data: {\"id\":\"b\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":\"error\"}]}\n\n",
+        "data: [DONE]\n\n"
+    ));
+    assert_eq!(
+        diff(CHAT, &golden, &actual),
+        [
+            "stream event 0 (message): text at /choices/0/delta/content: missing in actual",
+            "stream event 0 (message): /choices/0/delta/content: missing in actual",
+        ]
+    );
+    assert_eq!(
+        diff(CHAT, &actual, &golden),
+        [
+            "stream event 0 (message): text at /choices/0/delta/content: missing in golden",
+            "stream event 0 (message): /choices/0/delta/role: missing in actual",
+        ]
+    );
+}
+
+#[test]
+fn an_extra_delta_in_a_stream_event_is_a_difference() {
+    let golden = sse(concat!(
+        "data: {\"id\":\"a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    ));
+    let actual = sse(concat!(
+        "data: {\"id\":\"b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}},",
+        "{\"index\":1,\"delta\":{\"content\":\"Yo\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    ));
+    assert_eq!(
+        diff(CHAT, &golden, &actual),
+        [
+            "stream event 0 (message): text at /choices/1/delta/content: missing in golden",
+            "stream event 0 (message): /choices: golden has 1 items, actual has 2",
+        ]
+    );
+}
