@@ -9,6 +9,7 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -21,6 +22,17 @@ use crate::types::{
     EvictResponse, GenerationRequest, Hello, Memory, PrepareRequest, PrepareResponse,
     RerankRequest, RerankResponse,
 };
+
+// Every byte but the RFC 3986 unreserved characters is encoded in a path segment.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn segment(id: &str) -> String {
+    utf8_percent_encode(id, SEGMENT).to_string()
+}
 
 /// Failure of an EWP call.
 #[derive(Debug, thiserror::Error)]
@@ -164,7 +176,7 @@ impl EwpClient {
         model: &str,
         request: &EvictRequest,
     ) -> Result<EvictResponse, EwpError> {
-        let route = format!("/models/{model}/evict");
+        let route = format!("/models/{}/evict", segment(model));
         self.json(Method::POST, &route, Some(encode(request)?))
             .await
     }
@@ -186,7 +198,7 @@ impl EwpClient {
 
     /// `DELETE /generations/{id}`.
     pub async fn delete_generation(&self, id: &str) -> Result<(), EwpError> {
-        let route = format!("/generations/{id}");
+        let route = format!("/generations/{}", segment(id));
         let (status, body) = self.raw(Method::DELETE, &route, None).await?;
         if status != StatusCode::NO_CONTENT {
             return Err(status_error(status, &body));
