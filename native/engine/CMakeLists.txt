@@ -25,6 +25,7 @@ add_library(omlx_engine STATIC
   src/error.cpp
   src/json.cpp
   src/kv_cache.cpp
+  src/llama.cpp
   src/nn.cpp)
 target_include_directories(omlx_engine PUBLIC include PRIVATE src)
 target_link_libraries(omlx_engine PUBLIC mlx)
