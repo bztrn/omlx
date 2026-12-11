@@ -118,10 +118,8 @@ class LiveServer:
 
         Caller ``headers`` are merged over the authorization header.
         """
-        headers = {
-            "authorization": f"Bearer {API_KEY}",
-            **options.pop("headers", {}),
-        }
+        headers = httpx.Headers({"authorization": f"Bearer {API_KEY}"})
+        headers.update(options.pop("headers", None))
         return httpx.Client(
             base_url=self.base_url,
             headers=headers,
