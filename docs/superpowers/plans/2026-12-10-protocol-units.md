@@ -8,7 +8,7 @@ DRAFT - tasks being written
 
 **Architecture:** Task 1 records goldens at the function boundary by running the existing Python tests in-process, logging every outermost call to an in-scope function, then recomputing each output on clean reference code. Tokenizer inputs are captured as data (attribute values and lookup answers), and the external parsers that stay in Python (the tokenizer's native `tool_parser` and the K2 Horizon `parse_tool_groups` patch) are captured as call transcripts. The Rust crate has a small `py` layer that reproduces the Python semantics the parsers depend on (str whitespace and `\w`, `int()`/`float()`, `repr(float)`, the `json` module, and the `ast` subset used by `literal_eval`/`unparse`), then the units themselves: `thinking`, `tools::{coerce, spans, dialects, gemma4, parse}` and `stream_filter`. External parsers come in through a trait so the goldens can replay them.
 
-**Tech Stack:** Rust 1.97 (edition 2024, workspace `rust-version = "1.90"`), crates regex 1.13, serde_json 1.0 (`preserve_order`), indexmap 2.14, memchr 2.8, aho-corasick 1.1, thiserror 2.0, jsonschema 0.65 (`default-features = false`, added to omlx-parse in Task 10), proptest 1.12 (dev). Python 3.12.3 with pytest 9.1.1 for the extractors.
+**Tech Stack:** Rust 1.97 (edition 2024, workspace `rust-version = "1.90"`), crates regex 1.13, serde_json 1.0 (`preserve_order`), indexmap 2.14, memchr 2.8, aho-corasick 1.1, thiserror 2.0, jsonschema 0.65 (`default-features = false`, added to omlx-parse in Task 9), proptest 1.12 (dev). Python 3.12.3 with pytest 9.1.1 for the extractors.
 
 **Spec:** `docs/superpowers/specs/2026-12-10-native-rewrite-design.md` (track D, rulings R4 and R5, exit criterion E8).
 
@@ -67,11 +67,11 @@ Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
 
 Each item names the test that guards it; the test lives in the owning task.
 
-1. **Non-ASCII slicing and char-count limits.** Byte/char confusion panics on a char boundary or shifts a limit. Guard: `golden_spans.rs::json_value_end_counts_chars_not_bytes` and `golden_stream_filter.rs::cjk_prose_before_a_partial_marker` (Tasks 6 and 9).
+1. **Non-ASCII slicing and char-count limits.** Byte/char confusion panics on a char boundary or shifts a limit. Guard: `golden_spans.rs::json_value_end_counts_chars_not_bytes` and `golden_stream_filter.rs::cjk_prose_before_a_partial_marker` (Tasks 6 and 10).
 2. **Python whitespace (`\x1c`..`\x1f`, U+3000).** `trim()` keeps `\x1c`, Python `strip()` removes it. Guard: `py_core.rs::is_space_matches_python` (Task 2) and `golden_thinking.rs::python_whitespace_around_leading_think` (Task 4).
-3. **Number formatting in arguments.** Floats must print as Python `repr`, big ints exactly, `NaN`/`Infinity` as Python `json.dumps` does. Guard: `py_core.rs::float_repr_matches_python` and `golden_coerce.rs::coerce_numbers_like_python` (Tasks 2 and 5).
-4. **Chunk boundaries inside multibyte markers.** A feed boundary inside `｜` of `<｜DSML｜tool_calls>` must withhold the partial marker, not leak or panic. Guard: `golden_stream_filter.rs::dsml_marker_split_inside_a_multibyte_char` plus the 2,079 recorded chunkings (Task 9).
-5. **Adversarial size and nesting stay bounded and linear.** 262,144-char bounds, JSON depth and `ast` depth limits must return the Python outcome without stack overflow or quadratic rescans. Guard: `golden_spans.rs::json_value_end_bound_is_262144_chars` (Task 6), `py_expr.rs::hermes_depth_limits` (Task 3) and `golden_stream_filter.rs::long_unterminated_envelope_is_linear` (Task 9).
+3. **Number formatting in arguments.** Floats must print as Python `repr`, big ints exactly, `NaN`/`Infinity` as Python `json.dumps` does, `1e400` as `inf`. Guard: `py_core.rs::float_repr_matches_python`, `golden_coerce.rs::coerce_numbers_like_python` and `golden_coerce.rs::build_tool_call_drops_unserializable_arguments` (Tasks 2 and 5).
+4. **Chunk boundaries inside multibyte markers.** A feed boundary inside `｜` of `<｜DSML｜tool_calls>` must withhold the partial marker, not leak or panic. Guard: `golden_stream_filter.rs::dsml_marker_split_inside_a_multibyte_char` plus the 2,079 recorded chunkings (Task 10).
+5. **Adversarial size and nesting stay bounded and linear.** 262,144-char bounds, JSON depth and `ast` depth limits must return the Python outcome without stack overflow or quadratic rescans. Guard: `golden_spans.rs::json_value_end_bound_is_262144_chars` (Task 6), `py_expr.rs::hermes_depth_limits` (Task 3), `golden_dialects.rs::hermes_drops_a_call_too_deep_to_render` (Task 7) and `golden_stream_filter.rs::long_unterminated_envelope_is_linear` (Task 10).
 
 ---
 
@@ -80,7 +80,7 @@ Each item names the test that guards it; the test lives in the owning task.
 ```
 native/crates/omlx-parse/
   INVENTORY.md                 Task 1: in-scope and out-of-scope functions, owner task, golden file
-  Cargo.toml                   Task 10 adds jsonschema
+  Cargo.toml                   Task 9 adds jsonschema
   src/lib.rs                   module declarations, crate docs
   src/py/mod.rs                PyErr, PyErrKind, re-exports
   src/py/text.rs               is_space, py_strip, is_word, char helpers
@@ -96,9 +96,11 @@ native/crates/omlx-parse/
   src/tools/gemma4.rs          Gemma4 args transcoding and fallback, name remap, K2 groups
   src/tools/parse.rs           parse_tool_calls and the public entry points
   src/stream_filter.rs         ToolCallStreamFilter and segments
-  tests/common/mod.rs          golden IO, wire codec, record checker
-  tests/common/tools.rs        tokenizer profile decoding, transcript replay, ToolCall wire
-  tests/py_core.rs, tests/py_expr.rs, tests/golden_*.rs
+  tests/common/mod.rs          Task 2: golden IO, wire codec, record checker
+  tests/common/tools.rs        Task 5: tokenizer profile decoding, transcript replay, ToolCall wire
+  tests/py_core.rs, tests/golden_wire.rs (Task 2), tests/py_expr.rs (3), golden_thinking.rs (4),
+  golden_coerce.rs (5), golden_spans.rs (6), golden_dialects.rs (7), golden_gemma4.rs (8),
+  golden_parse.rs (9), golden_stream_filter.rs (10)
 tests/conformance/extract/{tool_calls,thinking,stream_filter}.py
 tests/conformance/test_extract_{tool_calls,thinking,stream_filter}.py
 tests/conformance/goldens/unit/{tool_calls,thinking,stream_filter}/*.jsonl
@@ -177,8 +179,8 @@ If a corpus test changes upstream, Task 1's extractor test fails first; regenera
 | 6 | Spans, boundaries and tag repair | `tools::spans`: JSON value end, XML boundaries, naked calls, marker spans |
 | 7 | Dialect parsers | `tools::dialects`: xml, namespaced, attribute-function, hermes, bracket |
 | 8 | Gemma4 arguments, name remap and K2 groups | `tools::gemma4` |
-| 9 | Tool-call stream filter | `stream_filter::ToolCallStreamFilter`, against 305 sessions and 2,079 chunkings |
-| 10 | Public parse entry points | `tools::parse`: `parse_tool_calls` and the thinking-aware wrappers |
+| 9 | Public parse entry points | `tools::parse`: `parse_tool_calls`, `parse_qwen_tool_calls` and the thinking-aware wrappers |
+| 10 | Tool-call stream filter | `stream_filter::ToolCallStreamFilter`, against 305 sessions and 2,079 chunkings |
 | 11 | Exit check (E8) | Run every golden replay, lint, and the extractor reproduction tests on the merged branch |
 
 ---
@@ -238,14 +240,14 @@ Source of truth for what the crate ports. Line numbers are `omlx/api/*.py` at ba
 | tool_calling.py:1897 `_parse_gemma4_tool_call_fallback` | `tools::gemma4::parse_gemma4_tool_call_fallback` | 8 | tool_calls/_parse_gemma4_tool_call_fallback |
 | tool_calling.py:1966 `_remap_tool_call_names` | `tools::gemma4::remap_tool_call_names` | 8 | tool_calls/_remap_tool_call_names |
 | tool_calling.py:2009 `_parse_k2_tool_calls` | `tools::gemma4::parse_k2_tool_calls` | 8 | via callers |
-| tool_calling.py:2030-2352 `parse_tool_calls` | `tools::parse::parse_tool_calls` | 10 | tool_calls/parse_tool_calls |
-| tool_calling.py:2355 `sanitize_tool_call_markup` | `tools::parse::sanitize_tool_call_markup` | 10 | tool_calls/sanitize_tool_call_markup |
+| tool_calling.py:2030-2352 `parse_tool_calls` | `tools::parse::parse_tool_calls` | 9 | tool_calls/parse_tool_calls |
+| tool_calling.py:2355 `sanitize_tool_call_markup` | `tools::parse::sanitize_tool_call_markup` | 9 | tool_calls/sanitize_tool_call_markup |
 | tool_calling.py:2376,2389 `_extract_tool_names`, `_opens_call` | `tools::{extract_tool_names, opens_call}` | 5 | via callers |
-| tool_calling.py:2396 `parse_qwen_tool_calls` | `tools::parse::parse_qwen_tool_calls` | 10 | tool_calls/parse_qwen_tool_calls |
-| tool_calling.py:2516 `extract_tool_calls_with_thinking` | `tools::parse::extract_tool_calls_with_thinking` | 10 | tool_calls/extract_tool_calls_with_thinking |
-| tool_calling.py:2656 `parse_tool_calls_with_thinking_fallback` | `tools::parse::parse_tool_calls_with_thinking_fallback` | 10 | tool_calls/parse_tool_calls_with_thinking_fallback |
-| tool_calling.py:2689 `ToolCallStreamSegment` | `stream_filter::StreamSegment` | 9 | stream_filter/* |
-| tool_calling.py:2696-3868 `ToolCallStreamFilter` | `stream_filter::ToolCallStreamFilter` | 9 | stream_filter/sessions, chunkings |
+| tool_calling.py:2396 `parse_qwen_tool_calls` | `tools::parse::parse_qwen_tool_calls` | 9 | tool_calls/parse_qwen_tool_calls |
+| tool_calling.py:2516 `extract_tool_calls_with_thinking` | `tools::parse::extract_tool_calls_with_thinking` | 9 | tool_calls/extract_tool_calls_with_thinking |
+| tool_calling.py:2656 `parse_tool_calls_with_thinking_fallback` | `tools::parse::parse_tool_calls_with_thinking_fallback` | 9 | tool_calls/parse_tool_calls_with_thinking_fallback |
+| tool_calling.py:2689 `ToolCallStreamSegment` | `stream_filter::StreamSegment` | 10 | stream_filter/* |
+| tool_calling.py:2696-3868 `ToolCallStreamFilter` | `stream_filter::ToolCallStreamFilter` | 10 | stream_filter/sessions, chunkings |
 
 ## Out of scope
 
@@ -1517,7 +1519,7 @@ pub fn parse_float(s: &str) -> Result<f64, PyErr>;        // float(str)
 // omlx_parse::py::json
 pub const MAX_DEPTH: usize = 9997;
 pub fn loads(s: &str, strict: bool) -> Result<PyValue, PyErr>;                 // json.loads(s, strict=strict)
-pub fn raw_decode(s: &str, start: usize) -> Result<(PyValue, usize), PyErr>;   // JSONDecoder().raw_decode, byte offsets
+pub fn raw_decode(s: &str, start: usize, strict: bool) -> Result<(PyValue, usize), PyErr>;   // JSONDecoder(strict=strict).raw_decode, byte offsets
 pub fn dumps(v: &PyValue) -> Result<String, PyErr>;                            // json.dumps(v, ensure_ascii=False)
 
 // tests/common/mod.rs (test-only harness every later golden test uses)
@@ -1969,14 +1971,21 @@ fn json_loads_matches_python() {
 
 #[test]
 fn json_raw_decode_matches_python() {
-    let (v, end) = raw_decode(r#"{"a": 1} tail"#, 0).unwrap();
+    let (v, end) = raw_decode(r#"{"a": 1} tail"#, 0, true).unwrap();
     assert_eq!((to_wire(&v), end), (json!({"a": 1}), 8));
-    let (v, end) = raw_decode("x [1, 2]", 2).unwrap();
+    let (v, end) = raw_decode("x [1, 2]", 2, true).unwrap();
     assert_eq!((to_wire(&v), end), (json!([1, 2]), 8));
     assert_eq!(
-        raw_decode(" [1]", 0).unwrap_err().kind,
+        raw_decode(" [1]", 0, true).unwrap_err().kind,
         PyErrKind::ValueError
     );
+    let control = "[\"a\u{1}\"]";
+    assert_eq!(
+        raw_decode(control, 0, true).unwrap_err().kind,
+        PyErrKind::ValueError
+    );
+    let (v, end) = raw_decode(control, 0, false).unwrap();
+    assert_eq!((to_wire(&v), end), (json!(["a\u{1}"]), 6));
 }
 ```
 
@@ -2657,9 +2666,9 @@ pub fn loads(s: &str, strict: bool) -> Result<PyValue, PyErr> {
     Ok(value)
 }
 
-/// `json.JSONDecoder().raw_decode(s, start)` with byte offsets.
-pub fn raw_decode(s: &str, start: usize) -> Result<(PyValue, usize), PyErr> {
-    decode_at(s, start, true)
+/// `json.JSONDecoder(strict=strict).raw_decode(s, start)` with byte offsets.
+pub fn raw_decode(s: &str, start: usize, strict: bool) -> Result<(PyValue, usize), PyErr> {
+    decode_at(s, start, strict)
 }
 
 enum Frame {
@@ -3913,6 +3922,613 @@ Expected: no output from fmt; clippy ends with `Finished` and no warnings.
 git add native/crates/omlx-parse/src/lib.rs native/crates/omlx-parse/src/thinking.rs native/crates/omlx-parse/tests/golden_thinking.rs
 git commit -F - <<'MSG'
 feat: port the thinking parser to omlx-parse
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 5: Tool-call types and argument coercion
+
+**Model:** opus
+**Chain:** protocol-units
+**Depends on:** 3
+
+**Files:**
+- Modify: `native/crates/omlx-parse/src/lib.rs` (add `pub mod tools;` after `pub mod thinking;`)
+- Create: `native/crates/omlx-parse/src/tools/mod.rs`, `native/crates/omlx-parse/src/tools/coerce.rs`
+- Modify: `native/crates/omlx-parse/tests/common/mod.rs` (append the line `pub mod tools;`)
+- Create: `native/crates/omlx-parse/tests/common/tools.rs`, `native/crates/omlx-parse/tests/golden_coerce.rs`
+
+**Interfaces:**
+- Consumes: `omlx_parse::py::{PyValue, PyDict, PyInt, PyErr, PyErrKind}`, `py::json::{loads, raw_decode, dumps}`, `py::num::{parse_int, parse_float}`, `py::text::{is_space, py_strip, RE_SPACE}` (Task 2); `py::expr::literal_eval(text: &str) -> Result<PyValue, PyErr>` (Task 3); `tests/common::{arg, arg_str, check_records, from_wire, to_wire}` (Task 2).
+- Produces:
+
+```rust
+// omlx_parse::tools (complete code below)
+pub struct ToolCall { pub name: String, pub arguments: String }
+pub struct NativeParser { pub module: Option<String> }
+pub struct TokenizerProfile { pub has_tool_calling: Option<bool>, pub tool_call_start: Option<String>, pub tool_call_end: Option<String>,
+    pub chat_template: Option<String>, pub think_start: Option<String>, pub name_or_path: Option<String>, pub tool_parser: Option<NativeParser> }
+pub trait ExternalParsers {
+    fn native(&self, text: &str, tools: Option<&PyValue>) -> Result<PyValue, PyErr>;     // tokenizer.tool_parser
+    fn k2_groups(&self, text: &str, tools: Option<&PyValue>) -> Result<PyValue, PyErr>;  // parse_tool_groups -> [cleaned, calls]
+}
+pub struct NoExternalParsers;                    // both methods: Err(ValueError)
+pub type ParseResult = (String, Option<Vec<ToolCall>>);
+pub struct ToolCallExtraction { pub cleaned_text: String, pub tool_calls: Option<Vec<ToolCall>>, pub cleaned_thinking: String,
+    pub tool_calls_from_thinking: bool, pub parse_errors: Vec<String> }
+pub fn extract_tool_names(tools: Option<&PyValue>) -> BTreeSet<String>;
+pub fn opens_call(payload: &str, tools: Option<&PyValue>) -> bool;
+pub fn is_mimo_tool_template(template: Option<&str>) -> bool;
+
+// omlx_parse::tools::coerce (bodies written in this task)
+pub fn serialize_tool_call_arguments(arguments: &PyValue) -> Result<String, PyErr>;
+pub fn build_tool_call(name: &str, arguments: &PyValue) -> Option<ToolCall>;
+pub fn tool_param_properties(func_name: &str, tools: Option<&PyValue>) -> PyDict;
+pub fn is_container_type(ptype: &str) -> bool;
+pub fn matches_union_type(value: &PyValue, types: &[PyValue]) -> Option<bool>;
+pub fn repair_json_value(val: &str) -> Option<PyValue>;
+pub fn coerce_param_value(val: &str, key: &str, props: &PyDict, func_name: &str) -> PyValue;
+
+// tests/common/tools.rs (test harness, complete code below)
+pub fn profile(w: &Value) -> Option<TokenizerProfile>;
+pub struct Replay;  impl Replay { pub fn new(native: &Value, k2: &Value) -> Self; pub fn restart(&self); pub fn native_exhausted(&self) -> bool; }  // impl ExternalParsers, Send + Sync
+pub fn call_to_wire(c: &ToolCall) -> Value;  pub fn calls_to_wire(calls: &Option<Vec<ToolCall>>) -> Value;  pub fn calls_from_wire(w: &Value) -> Vec<ToolCall>;
+pub fn text_and_calls(result: &(String, Option<Vec<ToolCall>>)) -> Value;   // {"$tuple": [text, calls|null]}
+pub fn tools_arg(rec: &Value) -> Option<PyValue>;
+```
+
+**Semantics of `tools::coerce` (port `omlx/api/tool_calling.py` lines 106-470; the goldens and the hand tests pin them):**
+- `serialize_tool_call_arguments` (line 106): a `Dict` is `py::json::dumps` (errors propagate, so an `Opaque` value is `TypeError`); a `Str` that `loads(s, true)` decodes to a dict is re-dumped (a `ValueError` from loads means "not a dict", a `RecursionError` propagates); anything else is `"{}"`.
+- `build_tool_call` (line 156): `Some(ToolCall)` with the serialized arguments, `None` when serialization returns any `PyErr`. Python additionally validates through pydantic `FunctionCall`; that validation accepts every string `dumps` produces, including `NaN`.
+- `tool_param_properties` (line 215), `is_container_type` (line 208, `object`, `array`, `arr`, or a `dict`/`list` prefix), `merge_json_fragments` (private, line 234; whitespace between fragments is `is_space`, fragments are decoded with `raw_decode(val, pos, false)`), `repair_json_value` (line 274; the repaired text is parsed with `loads(text, false)`, any `PyErr` gives `None`).
+- `matches_union_type` (line 318) reproduces jsonschema Draft 2020-12 `TYPE_CHECKER.is_type` without the jsonschema crate: `array` is `List` (a `Tuple` value counts as a list), `boolean` `Bool`, `integer` `Int` or a `Float` with zero fraction, `null` `None`, `number` `Int` or `Float`, `object` `Dict`, `string` `Str`; `Bool` is never `integer` or `number`. Entries are checked in order like Python's short-circuiting `any`: the first matching entry gives `Some(true)`; reaching an unknown name or a non-`Str` entry before any match gives `None` (Python's `UndefinedTypeCheck`/`TypeError`); no match gives `Some(false)`; an empty list is `None`.
+- `coerce_param_value` (line 355) follows the Python branch order exactly. Where Python calls `val.strip()` use `py_strip`; `len(stripped) <= 5` counts chars; `int(val.strip())` is `parse_int`; for `num`/`float` types `parse_float` then "integral finite value becomes `Int`" (`int(num)` of `inf`/`nan` raises in Python, so those fall through to the JSON parse, which yields `Float(inf)` for `1e400` and `Float(nan)` for `NaN`); `ast.literal_eval` is `py::expr::literal_eval`, keeping only `Dict`, `List` and `Tuple` results (a tuple becomes a list). Every `except` in the Python source catches all of `ValueError`, `SyntaxError`, `RecursionError` (and `TypeError` for the literal-eval branch), which is every `PyErr` the Rust helpers return.
+- Logging calls in the Python source are not ported.
+
+- [ ] **Step 1: Add the tool types and the test harness.** Add `pub mod tools;` to `native/crates/omlx-parse/src/lib.rs` after `pub mod thinking;`. Create `native/crates/omlx-parse/src/tools/mod.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Tool-call parsing (`omlx/api/tool_calling.py`).
+
+use std::collections::BTreeSet;
+
+use regex::Regex;
+
+use crate::py::{PyErr, PyErrKind, PyValue};
+
+pub mod coerce;
+
+/// A parsed tool call. The caller assigns the `call_...` id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub name: String,
+    /// The arguments as a JSON object string.
+    pub arguments: String,
+}
+
+/// The tokenizer's native tool parser, known by its Python module name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeParser {
+    pub module: Option<String>,
+}
+
+/// The tokenizer attributes the tool-call code reads. `None` is an absent or `None` attribute.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenizerProfile {
+    pub has_tool_calling: Option<bool>,
+    pub tool_call_start: Option<String>,
+    pub tool_call_end: Option<String>,
+    pub chat_template: Option<String>,
+    pub think_start: Option<String>,
+    pub name_or_path: Option<String>,
+    pub tool_parser: Option<NativeParser>,
+}
+
+/// Parsers that stay outside this crate (ruling R5).
+pub trait ExternalParsers {
+    /// `tokenizer.tool_parser(text, tools)`: a dict or a list of dicts with `name` and `arguments`.
+    fn native(&self, text: &str, tools: Option<&PyValue>) -> Result<PyValue, PyErr>;
+    /// `omlx.patches.k2_horizon.tool_parser.parse_tool_groups(text, tools)` as `[cleaned_text, calls]`.
+    fn k2_groups(&self, text: &str, tools: Option<&PyValue>) -> Result<PyValue, PyErr>;
+}
+
+/// No external parsers: every call fails with `ValueError`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoExternalParsers;
+
+impl ExternalParsers for NoExternalParsers {
+    fn native(&self, _text: &str, _tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
+        Err(PyErr::new(PyErrKind::ValueError, "no native tool parser"))
+    }
+
+    fn k2_groups(&self, _text: &str, _tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
+        Err(PyErr::new(PyErrKind::ValueError, "no K2 group parser"))
+    }
+}
+
+/// Text with the calls removed, and the calls (`None` when there are none).
+pub type ParseResult = (String, Option<Vec<ToolCall>>);
+
+/// Parsed tool calls plus sanitized reasoning text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallExtraction {
+    pub cleaned_text: String,
+    pub tool_calls: Option<Vec<ToolCall>>,
+    pub cleaned_thinking: String,
+    pub tool_calls_from_thinking: bool,
+    pub parse_errors: Vec<String>,
+}
+
+/// Function names of OpenAI-format tool definitions.
+pub fn extract_tool_names(tools: Option<&PyValue>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(PyValue::List(items) | PyValue::Tuple(items)) = tools {
+        for tool in items {
+            if let Some(PyValue::Dict(func)) = tool.as_dict().and_then(|t| t.get_str("function"))
+                && let Some(PyValue::Str(name)) = func.get_str("name")
+                && !name.is_empty()
+            {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Whether a payload starts like a call: a bracket, `call:`, or a declared tool name.
+pub fn opens_call(payload: &str, tools: Option<&PyValue>) -> bool {
+    let start = payload.trim_start_matches(crate::py::text::is_space);
+    if start.starts_with(['<', '{', '[']) || start.starts_with("call:") {
+        return true;
+    }
+    extract_tool_names(tools).iter().any(|name| {
+        Regex::new(&format!(
+            r"^{}{}*[(\[{{<:]",
+            regex::escape(name),
+            crate::py::text::RE_SPACE
+        ))
+        .is_ok_and(|re| re.is_match(start))
+    })
+}
+
+/// Whether a chat template writes qwen3_coder calls with no newline (MiMo).
+pub fn is_mimo_tool_template(template: Option<&str>) -> bool {
+    template.is_some_and(|t| t.contains("<tool_call><function="))
+}
+```
+
+Append `pub mod tools;` as the last line of `native/crates/omlx-parse/tests/common/mod.rs` and create `native/crates/omlx-parse/tests/common/tools.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+use std::sync::Mutex;
+
+use omlx_parse::py::{PyErr, PyErrKind, PyValue};
+use omlx_parse::tools::{ExternalParsers, NativeParser, TokenizerProfile, ToolCall};
+use serde_json::{Value, json};
+
+use super::from_wire;
+
+/// The recorded tokenizer, or `None` for a `null` tokenizer.
+pub fn profile(w: &Value) -> Option<TokenizerProfile> {
+    let map = w.as_object()?;
+    let text = |k: &str| map.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(TokenizerProfile {
+        has_tool_calling: map.get("has_tool_calling").and_then(Value::as_bool),
+        tool_call_start: text("tool_call_start"),
+        tool_call_end: text("tool_call_end"),
+        chat_template: text("chat_template"),
+        think_start: text("think_start"),
+        name_or_path: text("name_or_path"),
+        tool_parser: match map.get("tool_parser") {
+            Some(Value::Object(p)) => Some(NativeParser {
+                module: p.get("module").and_then(Value::as_str).map(str::to_string),
+            }),
+            _ => None,
+        },
+    })
+}
+
+/// Answers external parser calls from recorded transcripts, in call order.
+pub struct Replay {
+    native: Vec<Value>,
+    k2: Vec<Value>,
+    cursor: Mutex<(usize, usize)>,
+}
+
+impl Replay {
+    pub fn new(native: &Value, k2: &Value) -> Self {
+        let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        Self {
+            native: list(native),
+            k2: list(k2),
+            cursor: Mutex::new((0, 0)),
+        }
+    }
+
+    /// Starts both transcripts again from their first entry.
+    pub fn restart(&self) {
+        *self.cursor.lock().expect("cursor lock") = (0, 0);
+    }
+
+    /// Whether every recorded native call was made.
+    pub fn native_exhausted(&self) -> bool {
+        self.cursor.lock().expect("cursor lock").0 == self.native.len()
+    }
+
+    fn answer(entries: &[Value], index: usize, text: &str) -> Result<PyValue, PyErr> {
+        let entry = entries
+            .get(index)
+            .unwrap_or_else(|| panic!("no transcript entry {index} for {text:?}"));
+        assert_eq!(
+            entry["text"].as_str(),
+            Some(text),
+            "external call {index} text matches the transcript"
+        );
+        if let Some(name) = entry.get("raises").and_then(Value::as_str) {
+            let kind = PyErrKind::from_name(name).unwrap_or(PyErrKind::ValueError);
+            return Err(PyErr::new(kind, "replayed"));
+        }
+        Ok(from_wire(&entry["result"]))
+    }
+}
+
+impl ExternalParsers for Replay {
+    fn native(&self, text: &str, _tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
+        let index = {
+            let mut cursor = self.cursor.lock().expect("cursor lock");
+            cursor.0 += 1;
+            cursor.0 - 1
+        };
+        Self::answer(&self.native, index, text)
+    }
+
+    fn k2_groups(&self, text: &str, _tools: Option<&PyValue>) -> Result<PyValue, PyErr> {
+        let index = {
+            let mut cursor = self.cursor.lock().expect("cursor lock");
+            cursor.1 += 1;
+            cursor.1 - 1
+        };
+        Self::answer(&self.k2, index, text)
+    }
+}
+
+pub fn call_to_wire(c: &ToolCall) -> Value {
+    json!({"$call": [c.name, c.arguments]})
+}
+
+pub fn calls_to_wire(calls: &Option<Vec<ToolCall>>) -> Value {
+    match calls {
+        None => Value::Null,
+        Some(list) => Value::Array(list.iter().map(call_to_wire).collect()),
+    }
+}
+
+pub fn calls_from_wire(w: &Value) -> Vec<ToolCall> {
+    w.as_array()
+        .expect("tool_calls is a list")
+        .iter()
+        .map(|c| ToolCall {
+            name: c["$call"][0].as_str().expect("call name").to_string(),
+            arguments: c["$call"][1].as_str().expect("call arguments").to_string(),
+        })
+        .collect()
+}
+
+/// `(text, calls)` as the extractor encodes the tuple.
+pub fn text_and_calls(result: &(String, Option<Vec<ToolCall>>)) -> Value {
+    json!({"$tuple": [result.0, calls_to_wire(&result.1)]})
+}
+
+/// The `tools` argument, `None` when absent or `null`.
+pub fn tools_arg(rec: &Value) -> Option<PyValue> {
+    match rec["args"].get("tools") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(from_wire(v)),
+    }
+}
+```
+
+- [ ] **Step 2: Write the failing tests.** Create `native/crates/omlx-parse/tests/golden_coerce.rs` (the last two tests' expected values were printed by the Python reference):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::{arg, arg_str, check_records, from_wire, to_wire};
+use omlx_parse::py::PyValue;
+use omlx_parse::tools::coerce::{
+    build_tool_call, coerce_param_value, repair_json_value, serialize_tool_call_arguments,
+};
+use serde_json::{Value, json};
+
+fn props(rec: &Value) -> omlx_parse::py::PyDict {
+    match from_wire(arg(rec, "props")) {
+        PyValue::Dict(d) => d,
+        other => panic!("props is a dict, got {other:?}"),
+    }
+}
+
+#[test]
+fn serialize_tool_call_arguments_goldens() {
+    check_records(
+        "tool_calls/_serialize_tool_call_arguments.jsonl",
+        34,
+        |rec| serialize_tool_call_arguments(&from_wire(arg(rec, "arguments"))).map(|s| json!(s)),
+    );
+}
+
+#[test]
+fn coerce_param_value_goldens() {
+    check_records("tool_calls/_coerce_param_value.jsonl", 20, |rec| {
+        Ok(to_wire(&coerce_param_value(
+            arg_str(rec, "val"),
+            arg_str(rec, "key"),
+            &props(rec),
+            arg_str(rec, "func_name"),
+        )))
+    });
+}
+
+#[test]
+fn repair_json_value_goldens() {
+    check_records("tool_calls/_repair_json_value.jsonl", 3, |rec| {
+        Ok(repair_json_value(arg_str(rec, "val")).map_or(Value::Null, |v| to_wire(&v)))
+    });
+}
+
+#[test]
+fn coerce_numbers_like_python() {
+    let props = match from_wire(&json!({
+        "n": {"type": "number"},
+        "i": {"type": "integer"},
+        "s": {"type": "string"},
+        "u": {"type": ["integer", "null"]}
+    })) {
+        PyValue::Dict(d) => d,
+        _ => unreachable!(),
+    };
+    let cases = [
+        ("n", "1e400", json!({"$float": "inf"})),
+        ("n", "3.0", json!(3)),
+        ("n", "2.5", json!({"$float": "2.5"})),
+        ("n", "1_000", json!(1000)),
+        ("i", "007", json!(7)),
+        ("i", "3.0", json!({"$float": "3.0"})),
+        ("i", "\u{663}", json!(3)),
+        ("n", "NaN", json!({"$float": "nan"})),
+        ("n", "-0.0", json!(0)),
+        ("s", "\"SF\"", json!("SF")),
+        ("u", "5", json!(5)),
+        ("u", "\"x\"", json!("\"x\"")),
+        (
+            "i",
+            "99999999999999999999999",
+            json!({"$int": "99999999999999999999999"}),
+        ),
+    ];
+    for (key, val, want) in cases {
+        assert_eq!(
+            to_wire(&coerce_param_value(val, key, &props, "f")),
+            want,
+            "{key} {val:?}"
+        );
+    }
+}
+
+#[test]
+fn build_tool_call_drops_unserializable_arguments() {
+    let call = build_tool_call("f", &from_wire(&json!({"a": [1, {"$float": "nan"}]}))).unwrap();
+    assert_eq!(call.arguments, "{\"a\": [1, NaN]}");
+    assert_eq!(
+        build_tool_call("f", &from_wire(&json!([1, 2])))
+            .unwrap()
+            .arguments,
+        "{}"
+    );
+    let opaque = from_wire(&json!({"a": {"$opaque": "object"}}));
+    assert!(build_tool_call("f", &opaque).is_none());
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_coerce`
+Expected: compile error, `could not find coerce in tools` (or `file not found for module coerce`).
+
+- [ ] **Step 3: Implement `native/crates/omlx-parse/src/tools/coerce.rs`** with the seven functions of the Interfaces block and the semantics above. Private helpers (`merge_json_fragments`, `union_admits_boolean`, `union_keyword_types`) mirror lines 234, 333 and 340. The string, bool, container and int type sets are lines 202-205.
+
+- [ ] **Step 4: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_coerce --test golden_thinking --test py_core --test golden_wire`
+Expected: `golden_coerce`: `test result: ok. 5 passed`; the other three keep passing (9, 9 and 1).
+
+- [ ] **Step 5: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 6: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src/lib.rs native/crates/omlx-parse/src/tools native/crates/omlx-parse/tests/common native/crates/omlx-parse/tests/golden_coerce.rs
+git commit -F - <<'MSG'
+feat: add tool-call types and argument coercion to omlx-parse
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 6: Spans, boundaries and tag repair
+
+**Model:** opus
+**Chain:** protocol-units
+**Depends on:** 5
+
+**Files:**
+- Modify: `native/crates/omlx-parse/src/tools/mod.rs` (add `pub mod spans;` after `pub mod coerce;`)
+- Create: `native/crates/omlx-parse/src/tools/spans.rs`
+- Create: `native/crates/omlx-parse/tests/golden_spans.rs`
+
+**Interfaces:**
+- Consumes: `py::json::raw_decode(s: &str, start: usize, strict: bool) -> Result<(PyValue, usize), PyErr>`, `py::text::{is_space, py_strip, char_to_byte, RE_WORD, RE_SPACE}` (Task 2); `tests/common::{arg, arg_str, check_records}` (Task 2).
+- Produces (`omlx_parse::tools::spans`; every offset is a byte offset into `text` unless the line says chars):
+
+```rust
+pub const XML_FUNCTION_OPEN: &str = "<function=";
+pub const XML_FUNCTION_CLOSE: &str = "</function>";
+pub const XML_PARAMETER_OPEN: &str = "<parameter=";
+pub const XML_PARAMETER_CLOSE: &str = "</parameter>";
+pub const XML_LOOSE_CLOSE_LOOKAHEAD: usize = 8;
+pub const MAX_BOUNDARY_SCAN: usize = 262_144;                       // chars
+pub struct XmlFunctionBoundary { pub loose_end: Option<usize>, pub scanned: usize, /* private state */ }
+impl XmlFunctionBoundary {
+    pub fn new(loose_lookahead: Option<usize>) -> Self;
+    pub fn feed(&mut self, text: &str, start: usize) -> Option<usize>;
+}
+pub struct AttrOpen { pub start: usize, pub end: usize, pub kind: String, pub name: String }   // a `<function name="x">` / `<invoke name="x">` open tag
+pub fn attr_function_open_at(text: &str, idx: usize) -> Option<AttrOpen>;      // _ATTR_FUNCTION_OPEN_RE.match(text, idx)
+pub fn attr_element_open_search(text: &str, from: usize) -> Option<AttrOpen>;  // _ATTR_ELEMENT_OPEN_RE.search(text, from)
+pub fn json_value_end(text: &str, start: usize) -> Option<usize>;              // chars in, chars out (the golden boundary)
+pub fn json_value_end_bytes(text: &str, start: usize) -> Option<usize>;        // same rule on byte offsets
+pub fn naked_function_end(text: &str, start: usize) -> Option<usize>;
+pub fn wrap_naked_function_calls(text: &str) -> Option<String>;
+pub fn skip_ws(text: &str, idx: usize) -> usize;                               // ASCII " \t\r\n" only
+pub fn xml_function_payload_end(text: &str, payload_start: usize, end_marker: &str) -> Option<usize>;
+pub fn xml_element_value_end(text: &str, start: usize, close_tag: &str, next_open: &str) -> usize;
+pub fn repair_parameter_open_tags(text: &str) -> String;
+pub fn iter_xml_parameters(params_text: &str) -> Vec<(String, String)>;
+pub fn iter_attr_xml_parameters(params_text: &str) -> Vec<(String, String)>;
+pub fn find_attr_function_span(text: &str, open: &AttrOpen) -> Option<(usize, usize, String)>;
+pub fn find_marker_span_end(text: &str, payload_start: usize, end_marker: &str) -> Option<(usize, usize)>;
+pub fn marker_spans(text: &str, start_marker: &str, end_marker: &str) -> Vec<(usize, usize, String)>;
+pub fn marker_payloads(text: &str, start_marker: &str, end_marker: &str) -> Vec<String>;
+pub fn strip_marker_spans(text: &str, start_marker: &str, end_marker: &str) -> String;
+```
+
+**Semantics (port `omlx/api/tool_calling.py` lines 485-958 function by function, same names without the leading underscore):**
+- `XmlFunctionBoundary` (line 535) keeps tag-sized tails, so it stays linear across small chunks; `ch.isspace()` is `is_space`; the tails hold the last 12 chars (`len("</parameter>")`), counted in chars.
+- `json_value_end` (line 492): skip `" \t\r\n"`, require `{` or `[`, return `None` when more than `MAX_BOUNDARY_SCAN` chars remain from that index (count chars, but skip the count when the remaining byte length is already within the bound, so repeated calls stay cheap), then `raw_decode(text, idx, false)`; any `PyErr` is `None`. `json_value_end_bytes` is the same on byte offsets; `json_value_end` converts its char index in and its result out.
+- Regex translations (Python `re` on `str`): `\s` is `RE_SPACE`, `\w` is `RE_WORD`. `_QWEN_OPEN_RE` (line 631) is `<tool_call>|<function=[^\s>]+>`; `_XML_PARAMETER_OPEN_RE` (line 744) `<parameter=([\w.-]+)>`; `_ATTR_FUNCTION_OPEN_RE`/`_ATTR_ELEMENT_OPEN_RE` (lines 778, 780) `<(function)\s+name="([^"]+)"\s*>` and `<(function|invoke)\s+name="([^"]+)"\s*>`.
+- `repair_parameter_open_tags` (line 753) replaces `<parameter=NAME` plus an optional `=` with `<parameter=NAME>` when, after `is_space` characters, the text ends or continues with `</parameter>` or `</function>` (the Python look-ahead `(?=\s*(?:</parameter>|</function>|$))`; NAME is greedy `[\w.-]+`, and backtracking can never produce another match because NAME characters are neither space nor `<`).
+- `iter_attr_xml_parameters` (line 791) replaces `_ATTR_PARAM_RE` and its backreference with a scanner: at each `<param` or `<parameter` open (`<parameter` wins when `param` is not followed by `\s`), the element kind fixes the close tag `</param>` or `</parameter>`; first try a CDATA body (`\s*<![CDATA[`, the first `]]>` that is followed by `\s*` and the close tag, value verbatim), otherwise the text up to the first close tag (value `py_strip`ped); continue after the element; an open with no close is skipped and the search resumes one character later, as `finditer` does.
+- Iteration functions return `Vec`s instead of Python generators; `marker_spans` is `_iter_marker_spans` (line 912).
+
+- [ ] **Step 1: Write the failing tests.** Add `pub mod spans;` to `native/crates/omlx-parse/src/tools/mod.rs` after `pub mod coerce;`. Create `native/crates/omlx-parse/tests/golden_spans.rs` (expected values of the last two tests were printed by the Python reference; the 13 in the first is a char index):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::{arg, arg_str, check_records};
+use omlx_parse::tools::spans::{
+    MAX_BOUNDARY_SCAN, json_value_end, json_value_end_bytes, marker_payloads,
+    repair_parameter_open_tags, strip_marker_spans, wrap_naked_function_calls,
+};
+use serde_json::{Value, json};
+
+fn index(rec: &Value) -> usize {
+    usize::try_from(arg(rec, "start").as_i64().expect("start is an int")).expect("start >= 0")
+}
+
+#[test]
+fn json_value_end_goldens() {
+    check_records("tool_calls/_json_value_end.jsonl", 20, |rec| {
+        Ok(json!(json_value_end(arg_str(rec, "text"), index(rec))))
+    });
+}
+
+#[test]
+fn marker_payloads_goldens() {
+    check_records("tool_calls/_marker_payloads.jsonl", 5, |rec| {
+        Ok(json!(marker_payloads(
+            arg_str(rec, "text"),
+            arg_str(rec, "start_marker"),
+            arg_str(rec, "end_marker")
+        )))
+    });
+}
+
+#[test]
+fn strip_marker_spans_goldens() {
+    check_records("tool_calls/_strip_marker_spans.jsonl", 3, |rec| {
+        Ok(json!(strip_marker_spans(
+            arg_str(rec, "text"),
+            arg_str(rec, "start_marker"),
+            arg_str(rec, "end_marker")
+        )))
+    });
+}
+
+#[test]
+fn wrap_naked_function_calls_goldens() {
+    check_records("tool_calls/_wrap_naked_function_calls.jsonl", 5, |rec| {
+        Ok(json!(wrap_naked_function_calls(arg_str(rec, "text"))))
+    });
+}
+
+#[test]
+fn repair_parameter_open_tags_goldens() {
+    check_records("tool_calls/repair_parameter_open_tags.jsonl", 3, |rec| {
+        Ok(json!(repair_parameter_open_tags(arg_str(rec, "text"))))
+    });
+}
+
+#[test]
+fn json_value_end_counts_chars_not_bytes() {
+    let text = "\u{6570}\u{636e} {\"\u{540d}\": \"\u{503c}\"} \u{5c3e}";
+    assert_eq!(json_value_end(text, 2), Some(13));
+    assert_eq!(json_value_end(text, 3), Some(13));
+    let start = text.char_indices().nth(2).map(|(i, _)| i).unwrap();
+    let end = json_value_end_bytes(text, start).unwrap();
+    assert_eq!(&text[start..end], " {\"\u{540d}\": \"\u{503c}\"}");
+}
+
+#[test]
+fn json_value_end_bound_is_262144_chars() {
+    assert_eq!(MAX_BOUNDARY_SCAN, 262_144);
+    let fits = format!("{{\"a\": \"{}\"}}", "x".repeat(MAX_BOUNDARY_SCAN - 9));
+    assert_eq!(fits.len(), MAX_BOUNDARY_SCAN);
+    assert_eq!(json_value_end(&fits, 0), Some(MAX_BOUNDARY_SCAN));
+    assert_eq!(
+        json_value_end(&format!(" {fits}"), 0),
+        Some(MAX_BOUNDARY_SCAN + 1)
+    );
+    assert_eq!(json_value_end(&format!("{fits} "), 0), None);
+    let wide = format!("{{\"a\": \"{}\"}}", "\u{e9}".repeat(MAX_BOUNDARY_SCAN - 9));
+    assert_eq!(json_value_end(&wide, 0), Some(MAX_BOUNDARY_SCAN));
+    let deep = "[".repeat(100_000);
+    assert_eq!(json_value_end(&deep, 0), None);
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_spans`
+Expected: compile error, `file not found for module spans`.
+
+- [ ] **Step 2: Implement `native/crates/omlx-parse/src/tools/spans.rs`** to the interface and semantics above. Compile regexes once (`std::sync::LazyLock`); no `unwrap()` outside tests, so build them with `Regex::new(..).ok()` and treat a missing regex as no match, or use a hand scanner.
+
+- [ ] **Step 3: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_spans --test golden_coerce`
+Expected: `golden_spans`: `test result: ok. 7 passed`; `golden_coerce`: `test result: ok. 5 passed`.
+
+- [ ] **Step 4: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 5: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src/tools native/crates/omlx-parse/tests/golden_spans.rs
+git commit -F - <<'MSG'
+feat: add tool-call span and boundary scanners to omlx-parse
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
