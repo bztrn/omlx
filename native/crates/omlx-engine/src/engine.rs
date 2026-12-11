@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::CString;
+use std::ops::Range;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -9,7 +10,7 @@ use std::slice;
 
 use omlx_engine_sys as sys;
 
-use crate::payload::Dtype;
+use crate::payload::{Dtype, Payload, TensorView};
 use crate::{Error, check, struct_size};
 
 /// Shape of the loaded model as the cache store needs it.
@@ -301,6 +302,63 @@ impl Sequence {
             )
         })?;
         Ok(result.cache_tokens)
+    }
+
+    /// Copies the cache tokens in `tokens` into host memory. The end bound
+    /// may be [`crate::CACHE_END`].
+    pub fn extract(&self, tokens: Range<u32>) -> Result<Payload, Error> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: the sequence is alive and the out pointer is valid.
+        check(unsafe {
+            sys::omlx_cache_extract(self.raw.as_ptr(), tokens.start, tokens.end, &mut raw)
+        })?;
+        NonNull::new(raw)
+            .map(Payload::from_raw)
+            .ok_or_else(|| Error::Internal("payload handle is null".to_owned()))
+    }
+
+    /// Fills the empty cache from blocks that cover consecutive token ranges.
+    /// Each block lists keys then values for each layer; names are not read.
+    /// A block that does not fit the model is [`Error::CacheCorrupt`] and
+    /// leaves the cache empty.
+    pub fn restore(&mut self, blocks: &[&[TensorView<'_>]]) -> Result<(), Error> {
+        let mut raw_views = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let mut views = Vec::with_capacity(block.len());
+            for tensor in *block {
+                let mut shape = [0u64; sys::OMLX_MAX_DIMS];
+                shape
+                    .get_mut(..tensor.shape.len())
+                    .ok_or_else(|| {
+                        Error::CacheCorrupt("cache block has too many dimensions".to_owned())
+                    })?
+                    .copy_from_slice(&tensor.shape);
+                views.push(sys::omlx_tensor_view {
+                    struct_size: struct_size::<sys::omlx_tensor_view>(),
+                    dtype: tensor.dtype.code(),
+                    ndim: tensor.shape.len() as u32,
+                    reserved: 0,
+                    shape,
+                    data: tensor.data.as_ptr().cast(),
+                    nbytes: tensor.data.len(),
+                    name: ptr::null(),
+                });
+            }
+            raw_views.push(views);
+        }
+        let raw_blocks: Vec<sys::omlx_cache_block> = raw_views
+            .iter()
+            .map(|views| sys::omlx_cache_block {
+                struct_size: struct_size::<sys::omlx_cache_block>(),
+                reserved: 0,
+                views: views.as_ptr(),
+                n_views: views.len(),
+            })
+            .collect();
+        // SAFETY: raw_blocks and raw_views outlive the call and the engine copies the bytes.
+        check(unsafe {
+            sys::omlx_cache_restore(self.raw.as_ptr(), raw_blocks.as_ptr(), raw_blocks.len())
+        })
     }
 }
 

@@ -3,7 +3,8 @@
 //!
 //! An [`Engine`] and its [`Sequence`]s belong to the thread that loaded the
 //! engine. Both are `!Send`, so safe code cannot make the call that the C
-//! library answers with `OMLX_E_WRONG_THREAD`.
+//! library answers with `OMLX_E_WRONG_THREAD`. A [`Payload`] holds host bytes
+//! and may move to another thread.
 
 mod engine;
 mod payload;
@@ -13,7 +14,10 @@ use std::ffi::CStr;
 use omlx_engine_sys as sys;
 
 pub use engine::{Engine, EngineInfo, Finish, SeqParams, Sequence, TokenEvent};
-pub use payload::Dtype;
+pub use payload::{Dtype, Payload, TensorView};
+
+/// End bound for [`Sequence::extract`] that means "every token the cache holds".
+pub const CACHE_END: u32 = sys::OMLX_CACHE_END;
 
 /// A failed engine call: the status of `omlx_engine.h` with the message of `omlx_last_error`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -123,5 +127,6 @@ const _: fn() = || {
 
 const _: fn() = || {
     fn assert_send<T: Send>() {}
+    assert_send::<Payload>();
     assert_send::<Error>();
 };
