@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -29,6 +32,12 @@ struct omlx_seq {
   omlx_engine* engine;
   omlx::SeqState state;
   bool attached = false;
+};
+
+struct omlx_payload {
+  std::vector<std::vector<uint8_t>> buffers;
+  std::vector<std::string> names;
+  std::vector<omlx_tensor_view> views;
 };
 
 namespace {
@@ -244,6 +253,128 @@ omlx_status omlx_batch_remove(omlx_engine* engine, uint64_t uid, omlx_seq** deta
     row->second->attached = false;
     *detached_out = row->second;
     engine->rows.erase(row);
+  });
+}
+
+omlx_status omlx_cache_extract(omlx_seq* seq, uint32_t tok_begin, uint32_t tok_end,
+                               omlx_payload** out) {
+  return omlx::guard([&] {
+    require_detached(seq);
+    require(out != nullptr, "out is null");
+    uint32_t held = cache_tokens(seq);
+    if (tok_end == OMLX_CACHE_END) tok_end = held;
+    require(tok_begin < tok_end && tok_end <= held, "token range is outside the cache");
+    int begin = static_cast<int>(tok_begin);
+    int end = static_cast<int>(tok_end);
+
+    std::vector<mx::array> parts;
+    for (const omlx::KVCache& c : seq->state.cache) {
+      for (const mx::array* a : {&*c.keys, &*c.values}) {
+        parts.push_back(mx::contiguous(
+            mx::slice(*a, {0, 0, begin, 0}, {1, a->shape(1), end, a->shape(3)})));
+      }
+    }
+    mx::eval(parts);
+
+    auto payload = std::make_unique<omlx_payload>();
+    payload->buffers.reserve(parts.size());
+    payload->names.reserve(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const mx::array& a = parts[i];
+      const uint8_t* bytes = a.data<uint8_t>();
+      payload->buffers.emplace_back(bytes, bytes + a.nbytes());
+      payload->names.push_back("layers." + std::to_string(i / 2) +
+                               (i % 2 == 0 ? ".keys" : ".values"));
+      omlx_tensor_view view{};
+      view.struct_size = sizeof(omlx_tensor_view);
+      view.dtype = dtype_code(a.dtype());
+      view.ndim = static_cast<uint32_t>(a.ndim());
+      for (size_t d = 0; d < a.ndim(); ++d) {
+        view.shape[d] = static_cast<uint64_t>(a.shape(static_cast<int>(d)));
+      }
+      view.data = payload->buffers.back().data();
+      view.nbytes = a.nbytes();
+      view.name = payload->names.back().c_str();
+      payload->views.push_back(view);
+    }
+    *out = payload.release();
+  });
+}
+
+omlx_status omlx_payload_views(const omlx_payload* payload, const omlx_tensor_view** views,
+                               size_t* n_views) {
+  return omlx::guard([&] {
+    require(payload != nullptr && views != nullptr && n_views != nullptr, "argument is null");
+    *views = payload->views.data();
+    *n_views = payload->views.size();
+  });
+}
+
+void omlx_payload_release(omlx_payload* payload) { delete payload; }
+
+omlx_status omlx_cache_restore(omlx_seq* seq, const omlx_cache_block* blocks, size_t n_blocks) {
+  return omlx::guard([&] {
+    require_detached(seq);
+    require(cache_tokens(seq) == 0, "sequence cache is not empty");
+    require(blocks != nullptr && n_blocks > 0, "restore needs at least one block");
+
+    const omlx::LlamaModel& model = seq->engine->model;
+    const omlx::LlamaConfig& c = model.config();
+    const mx::Dtype dtype = model.dtype();
+    const size_t n_tensors = 2 * static_cast<size_t>(c.num_hidden_layers);
+    auto corrupt = [](const std::string& what) {
+      throw Error(OMLX_E_CACHE_CORRUPT, "cache block " + what);
+    };
+
+    std::vector<std::vector<mx::array>> pieces(n_tensors);
+    uint64_t total = 0;
+    for (size_t b = 0; b < n_blocks; ++b) {
+      require_struct(&blocks[b], "omlx_cache_block");
+      const omlx_cache_block& block = blocks[b];
+      if (block.n_views != n_tensors || block.views == nullptr) {
+        corrupt("does not hold two tensors per layer");
+      }
+      uint64_t tokens = 0;
+      for (size_t t = 0; t < n_tensors; ++t) {
+        const omlx_tensor_view& v = block.views[t];
+        require_struct(&v, "omlx_tensor_view");
+        if (t == 0) tokens = v.shape[2];
+        if (v.dtype != dtype_code(dtype)) corrupt("has the wrong dtype");
+        if (v.ndim != 4 || v.shape[0] != 1 ||
+            v.shape[1] != static_cast<uint64_t>(c.num_key_value_heads) ||
+            v.shape[3] != static_cast<uint64_t>(c.head_dim)) {
+          corrupt("has the wrong shape");
+        }
+        if (v.shape[2] == 0 || v.shape[2] != tokens) corrupt("has uneven token counts");
+        if (v.shape[2] > static_cast<uint64_t>(INT32_MAX) - total) {
+          throw Error(OMLX_E_OVERFLOW, "restored cache is too long");
+        }
+        const uint64_t expected = v.shape[1] * v.shape[2] * v.shape[3] * dtype.size();
+        if (v.data == nullptr || v.nbytes != expected) corrupt("has the wrong byte size");
+
+        std::unique_ptr<void, void (*)(void*)> copy(std::malloc(v.nbytes), &std::free);
+        if (!copy) throw std::bad_alloc();
+        std::memcpy(copy.get(), v.data, v.nbytes);
+        pieces[t].push_back(mx::array(
+            copy.get(),
+            {1, c.num_key_value_heads, static_cast<int>(v.shape[2]), c.head_dim},
+            dtype, [](void* p) { std::free(p); }));
+        (void)copy.release();
+      }
+      total += tokens;
+    }
+
+    std::vector<omlx::KVCache> cache(static_cast<size_t>(c.num_hidden_layers));
+    std::vector<mx::array> state;
+    for (size_t l = 0; l < cache.size(); ++l) {
+      cache[l].keys = mx::concatenate(pieces[2 * l], 2);
+      cache[l].values = mx::concatenate(pieces[2 * l + 1], 2);
+      cache[l].offset = static_cast<int>(total);
+      state.push_back(*cache[l].keys);
+      state.push_back(*cache[l].values);
+    }
+    mx::eval(state);
+    seq->state.cache = std::move(cache);
   });
 }
 
