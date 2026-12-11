@@ -25,14 +25,14 @@ from omlx.exceptions import (
     SchedulerQueueFullError,
 )
 from omlx.worker.ewp_host import create_ewp_router
-from tests.conformance.recorder import REPO_ROOT, serve_on_uds
+from tests.conformance.native_bin import native_binary
+from tests.conformance.recorder import serve_on_uds
 from tests.conformance.tiny_model import MODEL_ID, build_tiny_model
 from tests.integration.test_server_endpoints import (
     MockEmbeddingEngineImpl,
     MockRerankerEngineImpl,
 )
 
-CONFORM = REPO_ROOT / "native" / "target" / "debug" / "omlx-conform"
 PREFIX = "/_engine/v1"
 CHAT = {"type": "chat", "messages": [{"role": "user", "content": "hello world"}]}
 
@@ -871,10 +871,9 @@ def test_ewp_text_equals_the_public_chat_stream(tiny_host):
 
 
 def test_conformance_suite_passes_on_the_python_host(tiny_host):
-    if not CONFORM.exists():
-        pytest.skip(f"{CONFORM} is not built")
+    conform = native_binary("omlx-conform")
     result = subprocess.run(
-        [str(CONFORM), "ewp", "--uds", str(tiny_host.socket), "--model", MODEL_ID],
+        [str(conform), "ewp", "--uds", str(tiny_host.socket), "--model", MODEL_ID],
         capture_output=True,
         text=True,
         timeout=300,

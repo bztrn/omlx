@@ -5,10 +5,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
+from tests.conformance.native_bin import native_binary
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "native" / "target" / "debug" / "omlx-server"
 
 INNER = """
 from fastapi import FastAPI, Request
@@ -63,8 +62,7 @@ def test_streams_arrive_whole():
 
 
 def test_testclient_requests_go_through_the_binary(tmp_path):
-    if not BINARY.is_file():
-        pytest.skip("build it first: cd native && cargo build -p omlx-server")
+    binary = native_binary("omlx-server")
     tests = tmp_path / "tests"
     tests.mkdir()
     (tests / "test_inner.py").write_text(INNER)
@@ -79,7 +77,7 @@ def test_testclient_requests_go_through_the_binary(tmp_path):
             "-p",
             "tests.conformance.via_front_door",
             "--front-door",
-            str(BINARY),
+            str(binary),
             "--rootdir",
             str(tmp_path),
             str(tests / "test_inner.py"),

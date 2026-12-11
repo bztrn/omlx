@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 
+from tests.conformance.native_bin import native_binary
 from tests.conformance.recorder import (
     GOLDEN_DIR,
     OPENAPI_SNAPSHOT,
@@ -21,7 +22,6 @@ from tests.conformance.recorder import (
     serve_on_uds,
 )
 
-CONFORM = REPO_ROOT / "native" / "target" / "debug" / "omlx-conform"
 SAMPLE_TEST = """
 from fastapi import FastAPI
 from fastapi.responses import Response
@@ -147,18 +147,12 @@ def replay(
         "-p",
         "tests.conformance.recorder",
         f"--omlx-http-replay={golden_dir}",
-        f"--omlx-conform={CONFORM}",
+        f"--omlx-conform={native_binary('omlx-conform')}",
         *test_files,
         env=env,
     )
 
 
-needs_conform = pytest.mark.skipif(
-    not CONFORM.exists(), reason=f"{CONFORM} is not built"
-)
-
-
-@needs_conform
 def test_replay_of_a_fresh_recording_has_no_difference(socket_dir):
     sample = socket_dir / "test_sample.py"
     sample.write_text(SAMPLE_TEST, encoding="utf-8")
@@ -184,7 +178,6 @@ def test_replay_of_a_fresh_recording_has_no_difference(socket_dir):
     assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
 
 
-@needs_conform
 def test_replay_leaves_no_temporary_files(socket_dir):
     tmp = socket_dir / "tmp"
     tmp.mkdir()
@@ -200,7 +193,6 @@ def test_replay_leaves_no_temporary_files(socket_dir):
     assert sorted(path.name for path in tmp.glob("omlx-http-*")) == []
 
 
-@needs_conform
 def test_replay_of_the_committed_goldens_has_no_difference():
     result = replay(
         GOLDEN_DIR,
@@ -215,7 +207,6 @@ def test_replay_of_the_committed_goldens_has_no_difference():
     assert result.returncode == 0, result.stdout
 
 
-@needs_conform
 def test_replay_reports_a_seeded_mutation(socket_dir):
     golden = (GOLDEN_DIR / "test_sse_keepalive.jsonl").read_text(encoding="utf-8")
     assert golden.count('\\"content\\":\\"Hi\\"') == 1
@@ -234,7 +225,6 @@ def test_replay_reports_a_seeded_mutation(socket_dir):
     assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
 
 
-@needs_conform
 def test_replay_reports_recorded_exchanges_no_test_requested(socket_dir):
     lines = (GOLDEN_DIR / "test_sse_keepalive.jsonl").read_text(encoding="utf-8")
     first = json.loads(lines.splitlines()[0])
@@ -260,7 +250,6 @@ def test_replay_reports_recorded_exchanges_no_test_requested(socket_dir):
     )
 
 
-@needs_conform
 def test_replay_does_not_judge_tests_a_selection_left_out():
     selected = replay(
         GOLDEN_DIR, "tests/test_sse_keepalive.py", "-k", "test_chat_completion_stream"
