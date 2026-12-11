@@ -241,3 +241,20 @@ def test_stop_never_signals_a_process_that_reused_the_worker_pid(tmp_path, monke
         stranger.kill()
         stranger.wait()
 
+
+def test_the_refusal_names_the_installed_file_and_a_remedy_that_works(
+    tmp_path, monkeypatch
+):
+    installed = tmp_path / "bin" / "omlx-server"
+    built = tmp_path / "target" / "omlx-server"
+    monkeypatch.setattr(
+        live, "shadowing_binary", lambda front_door, interpreter: installed
+    )
+    with pytest.raises(pytest.fail.Exception) as refused:
+        live.refuse_shadowing(built)
+    assert str(refused.value) == (
+        f"{installed} would be used instead of {built}. Remove it before running "
+        f"the live gates (rm {installed}); running `make native` again cannot "
+        "help, because it installs a copy of a release build. Run `make native` "
+        "afterwards if you want the installed front door back."
+    )

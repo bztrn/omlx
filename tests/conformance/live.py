@@ -54,8 +54,10 @@ def refuse_shadowing(front_door: Path) -> None:
     shadow = shadowing_binary(front_door, Path(sys.executable))
     if shadow is not None:
         pytest.fail(
-            f"{shadow} would be used instead of {front_door}; "
-            "remove it or run `make native` again",
+            f"{shadow} would be used instead of {front_door}. Remove it before "
+            f"running the live gates (rm {shadow}); running `make native` again "
+            "cannot help, because it installs a copy of a release build. Run "
+            "`make native` afterwards if you want the installed front door back.",
             pytrace=False,
         )
 

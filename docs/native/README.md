@@ -60,6 +60,15 @@ Run everything from the repository root in the Python environment that has `mlx`
 that start native binaries build them with `cargo build --locked` and skip only when `cargo` is missing; the
 official-client check needs `node` and `npm` and the npm registry.
 
+The live gates (E2 live, E3, E7, the live-process checks and the official-client check) refuse to run while an
+`omlx-server` installed by `make native` sits next to the Python interpreter, because `omlx serve` would run that
+copy instead of the binary the tests just built; running `make native` again cannot help. Remove it first, and run
+`make native` again afterwards if you want it installed:
+
+```bash
+rm "$(python -c 'import pathlib, sys; print(pathlib.Path(sys.executable).parent / "omlx-server")')"
+```
+
 | Gate | What it shows | Command |
 |---|---|---|
 | E1 | The four HTTP suites of design R2 pass through the front door as they pass directly (one documented exclusion) | `python -m pytest -p no:cacheprovider -n 0 -q tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py`, then the same with `-rx -p tests.conformance.via_front_door --front-door native/target/debug/omlx-server` |
