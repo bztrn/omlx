@@ -43,12 +43,18 @@ def probed():
 
 
 def stream_request(port: int) -> bytes:
+    """A greedy chat stream that runs until the client closes it.
+
+    ``ignore_eos`` keeps the random weights from ending it on their own, which
+    would leave no pending receive to see ``http.disconnect``.
+    """
     body = json.dumps(
         {
             "model": MODEL_ID,
             "messages": [{"role": "user", "content": "hello world"}],
             "max_tokens": 4096,
             "temperature": 0,
+            "ignore_eos": True,
             "stream": True,
         }
     ).encode()
