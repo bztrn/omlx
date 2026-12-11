@@ -7536,10 +7536,9 @@ from tests.conformance.recorder import (
 )
 ```
 
-and append at the end of the file:
+and append at the end of the file, after two blank lines:
 
 ```python
-
 @needs_conform
 def test_replay_of_the_committed_goldens_has_no_difference():
     result = replay(GOLDEN_DIR, "tests/test_sse_keepalive.py")
