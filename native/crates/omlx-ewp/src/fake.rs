@@ -10,11 +10,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::server::{error_response, event_frame, event_stream_response};
 use crate::types::{
@@ -43,6 +43,8 @@ pub enum Fault {
     None,
     /// End a generation that reaches `max_tokens` without its terminal event.
     NoTerminal,
+    /// Keep generating to the end after the client closed the stream.
+    IgnoreDisconnect,
 }
 
 #[derive(Debug, Default)]
@@ -295,6 +297,7 @@ async fn generations(State(shared): State<Arc<Shared>>, body: Bytes) -> Response
             &format!("generation '{}' is still running", request.id),
         );
     }
+    let fault = shared.fault;
     let run = Run {
         prompt_tokens: word_count(&request.input),
         max_tokens: u64::from(max_tokens),
@@ -303,13 +306,25 @@ async fn generations(State(shared): State<Arc<Shared>>, body: Bytes) -> Response
         shared,
         request,
     };
-    event_stream_response(stream::unfold(run, |mut run| async move {
+    let frames = stream::unfold(run, |mut run| async move {
         if run.phase == Phase::Tokens {
             tokio::time::sleep(TOKEN_INTERVAL).await;
         }
         let frame = event_frame(&run.step()?).ok()?;
         Some((frame, run))
-    }))
+    });
+    if fault != Fault::IgnoreDisconnect {
+        return event_stream_response(frames);
+    }
+    let (sender, mut receiver) = mpsc::channel::<Bytes>(1);
+    tokio::spawn(async move {
+        let mut frames = std::pin::pin!(frames);
+        while let Some(frame) = frames.next().await {
+            // A closed receiver is ignored: this fault keeps generating regardless.
+            let _ = sender.send(frame).await;
+        }
+    });
+    event_stream_response(stream::poll_fn(move |context| receiver.poll_recv(context)))
 }
 
 async fn delete_generation(

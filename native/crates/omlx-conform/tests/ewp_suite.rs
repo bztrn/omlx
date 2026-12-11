@@ -100,3 +100,23 @@ async fn an_absent_host_fails_every_check_that_needs_it() {
     );
     assert!(results[0].line().starts_with("FAIL hello: connect "));
 }
+
+#[tokio::test]
+async fn a_host_that_keeps_generating_after_a_drop_fails() {
+    let (_dir, client) = serve(FakeHost::with_fault(Fault::IgnoreDisconnect));
+    let results = ewp_suite::run(&client, &options(false)).await;
+    let failed: Vec<String> = results
+        .iter()
+        .filter(|result| matches!(result.verdict, Verdict::Fail(_)))
+        .map(|result| result.line())
+        .collect();
+    let busy = "ModelRow { id: \"fake-llm\", loaded: true, loading: false, pinned: false, \
+                estimated_bytes: 1000, resident_bytes: 1000, leases: 1, active: 1 }";
+    assert_eq!(
+        failed,
+        [
+            format!("FAIL drop_aborts: idle after drop not reached within 10s: {busy}"),
+            format!("FAIL evict: idle before evict not reached within 10s: {busy}"),
+        ]
+    );
+}
