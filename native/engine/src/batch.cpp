@@ -69,7 +69,8 @@ void DecodeBatch::insert(uint64_t uid, SeqState* seq, uint32_t last_token) {
     for (size_t l = 0; l < cache_.size(); ++l) cache_[l].extend(sub[l]);
     next_tokens_ = mx::concatenate({*next_tokens_, sampled}, 0);
   }
-  next_logprobs_.push_back(mx::take(logprobs, 0, 0));
+  // Event logprobs are float32 for the ABI; sampling stays in the model dtype.
+  next_logprobs_.push_back(mx::take(mx::astype(logprobs, mx::float32), 0, 0));
   rows_.push_back(rows[0]);
 }
 
@@ -84,7 +85,7 @@ void DecodeBatch::step(std::vector<StepEvent>& events) {
   logits = mx::squeeze(logits, 1);
   auto logprobs = mx::subtract(logits, mx::logsumexp(logits, -1, true));
   next_tokens_ = sample(rows_, logprobs);
-  next_logprobs_ = split_rows(logprobs);
+  next_logprobs_ = split_rows(mx::astype(logprobs, mx::float32));
 
   std::vector<mx::array> pending = {*next_tokens_};
   pending.insert(pending.end(), next_logprobs_.begin(), next_logprobs_.end());

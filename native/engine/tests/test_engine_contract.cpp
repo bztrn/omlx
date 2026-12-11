@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -319,9 +320,24 @@ static void half_precision_models_keep_their_cache_dtype() {
     CHECK_STATUS(omlx_cache_restore(target, &block, 1), OMLX_OK);
     uint64_t uid = 0;
     CHECK_STATUS(omlx_batch_insert(engine, target, 4, &uid), OMLX_OK);
-    omlx_token_event event{};
-    CHECK_STATUS(omlx_decode_step(engine, &event, 1, &n), OMLX_OK);
-    CHECK(n == 1 && event.cache_tokens == 5 && event.token < 64);
+    // The event logprobs are float32 whatever the model dtype: vocab_size
+    // finite values, peaking at the reported (greedy) token, summing to 1.
+    for (uint32_t step = 0; step < 3; ++step) {
+      omlx_token_event event{};
+      event.struct_size = sizeof(omlx_token_event);
+      CHECK_STATUS(omlx_decode_step(engine, &event, 1, &n), OMLX_OK);
+      CHECK(n == 1 && event.cache_tokens == 5 + step && event.token < info.vocab_size);
+      CHECK(event.logprobs != nullptr);
+      uint32_t best = 0;
+      double total = 0.0;
+      for (uint32_t v = 0; v < info.vocab_size; ++v) {
+        CHECK(std::isfinite(event.logprobs[v]));
+        if (event.logprobs[v] > event.logprobs[best]) best = v;
+        total += std::exp(static_cast<double>(event.logprobs[v]));
+      }
+      CHECK(best == event.token);
+      CHECK(std::fabs(std::log(total)) < 1e-2);
+    }
 
     omlx_payload_release(payload);
     omlx_seq* detached = nullptr;
