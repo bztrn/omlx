@@ -1893,6 +1893,12 @@ Example directory structure:
                 )
             if args.worker and (args.uds is None or args.supervisor_pid is None):
                 parser.error("--worker requires --uds and --supervisor-pid")
+            # The restart endpoint and the GPU power marker signal this pid.
+            if args.worker and not 0 < args.supervisor_pid == os.getppid():
+                parser.error(
+                    "--supervisor-pid must be the pid of the process that "
+                    "started the worker"
+                )
             serve_command(args)
         elif args.command in {"start", "stop", "restart"}:
             sys.exit(lifecycle_command(args))

@@ -421,3 +421,28 @@ def test_a_front_door_that_cannot_be_executed_restarts_as_the_python_server(
     assert serve.calls["activate"] == 1
     assert _boot_record(serve.base) == {"state": "pending", "version": "9.9.9"}
     assert "Binding server at http://127.0.0.1:8123\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pid", [-1, 0, 1, 778])
+def test_worker_refuses_a_supervisor_that_is_not_its_parent(monkeypatch, capsys, pid):
+    monkeypatch.setattr(os, "getppid", lambda: 777)
+    monkeypatch.setattr(cli, "serve_command", lambda args: pytest.fail("served"))
+    flags = ["--worker", "--uds", "/tmp/w.sock", "--supervisor-pid", str(pid)]
+    monkeypatch.setattr(sys, "argv", ["omlx", "serve", *flags])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    assert exited.value.code == 2
+    assert capsys.readouterr().err.endswith(
+        "error: --supervisor-pid must be the pid of the process that started "
+        "the worker\n"
+    )
+
+
+def test_worker_accepts_its_parent_as_the_supervisor(monkeypatch):
+    served = []
+    monkeypatch.setattr(os, "getppid", lambda: 777)
+    monkeypatch.setattr(cli, "serve_command", served.append)
+    flags = ["--worker", "--uds", "/tmp/w.sock", "--supervisor-pid", "777"]
+    monkeypatch.setattr(sys, "argv", ["omlx", "serve", *flags])
+    cli.main()
+    assert [args.supervisor_pid for args in served] == [777]
