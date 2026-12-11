@@ -26,6 +26,12 @@ The Python server keeps answering every public route. With the native front door
 `omlx serve --worker --uds <base>/run/pyhost-<port>.sock --supervisor-pid <pid>`, and accepts clients once the
 worker answers `/health`. If either process ends, the other follows.
 
+Not there yet: the EWP host fills in only the sampling values of `get_sampling_params` (temperature, top_p, top_k,
+the repetition, presence and frequency penalties, min_p, max_tokens and the xtc values) and passes `stop` and
+`seed` through. It does not apply the per-model thinking budget, the chat template arguments from the model
+settings, the preserve-thinking default or `stop_skips_reasoning`, which the public routes apply; a caller of EWP
+sends these itself or does without them. Only `omlx-conform` speaks EWP today.
+
 ## Build
 
 ```bash

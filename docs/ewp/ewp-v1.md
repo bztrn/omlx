@@ -11,8 +11,9 @@ a message against the `$defs` entry named in this document. The Rust wire types 
 
 ## Transport
 
-- HTTP/1.1 on a Unix domain socket. The pyhost socket is `<base>/run/pyhost.sock` and the native engine socket is
-  `<base>/run/engine.sock`; the directory has mode 0700, which is the only access control.
+- HTTP/1.1 on a Unix domain socket. The pyhost socket is `<base>/run/pyhost-<port>.sock`, where `<port>` is the
+  public port, and the native engine socket is `<base>/run/engine.sock`; the directory has mode 0700, which is the
+  only access control.
 - Every route is under the prefix `/_engine/v1`. The public listener answers 404 for any path under `/_engine/`.
 - Request and response bodies are JSON (`application/json`, UTF-8) except the generation stream.
 - A client opens one connection per call. Closing the connection of a generation stream aborts the generation.
@@ -64,8 +65,13 @@ Body `GenerationRequest`:
 - `input`: `{"type": "chat", "messages": [...], "tools": [...], "chat_template_kwargs": {...}}` with at least one
   message, or `{"type": "completion", "prompt": "..."}`. Messages and tools use the OpenAI chat shapes.
 - `sampling` (optional): `max_tokens` (at least 1), `temperature` (at least 0), `top_p`, `top_k`, `min_p`,
-  `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `stop`, `seed`. An absent field takes the
-  value the public API would use for the model; the server that mounts the host supplies it.
+  `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `stop`, `seed`. The server that mounts the host
+  fills in an absent sampling value the way `get_sampling_params` does for the public API and the model:
+  `temperature`, `top_p`, `top_k`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `min_p`,
+  `max_tokens`, `xtc_probability` and `xtc_threshold`; `stop` and `seed` pass through as sent. In v1 the host does
+  not apply the other per-model steps of the public routes: the thinking budget, the chat template arguments from
+  the model settings, the preserve-thinking default and `stop_skips_reasoning`. A client sends what it needs of
+  these itself (chat template arguments in `input.chat_template_kwargs`) or does without them.
 
 A request whose body is malformed is refused before the stream starts with 400 `invalid_request`. Otherwise the
 answer is `200` with `content-type: text/event-stream`. Each event is
