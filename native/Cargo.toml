@@ -31,14 +31,9 @@ repository = "https://github.com/jundot/omlx"
 publish = false
 
 [workspace.dependencies]
-omlx-auth = { path = "crates/omlx-auth" }
-omlx-config = { path = "crates/omlx-config" }
 omlx-engine-sys = { path = "crates/omlx-engine-sys" }
 omlx-ewp = { path = "crates/omlx-ewp" }
-omlx-parse = { path = "crates/omlx-parse" }
-omlx-web = { path = "crates/omlx-web" }
 
-aho-corasick = "1.1"
 anyhow = "1.0"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
@@ -50,17 +45,15 @@ hmac = "0.13"
 http = "1.6"
 http-body = "1.1"
 http-body-util = "0.1"
-hyper = { version = "1.13", features = ["full"] }
-hyper-util = { version = "0.1", features = ["full"] }
+hyper = { version = "1.13", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 indexmap = { version = "2.14", features = ["serde"] }
 jsonschema = { version = "0.65", default-features = false }
 libc = "0.2"
-memchr = "2.8"
 minijinja = { version = "3.1", features = ["json", "preserve_order", "loop_controls", "urlencode"] }
-nix = { version = "0.32", features = ["fs", "process", "signal", "socket", "user"] }
+nix = { version = "0.32", features = ["fs", "signal"] }
 percent-encoding = "2.3"
 pin-project-lite = "0.2"
-proptest = "1.12"
 rcgen = "0.14"
 regex = "1.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -69,19 +62,15 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha1 = "0.11"
 sha2 = "0.11"
-similar = "3.2"
 subtle = "2.6"
 tempfile = "3.27"
 thiserror = "2.0"
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = "0.30"
-tokio-util = { version = "0.7", features = ["io"] }
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["fs"] }
+tokio-util = "0.7"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2.5"
+tracing-subscriber = "0.3"
 
 [profile.dev]
 debug = "line-tables-only"
