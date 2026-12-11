@@ -38,10 +38,10 @@ Owned paths (touch nothing else; `.superpowers/` is git-excluded scratch):
 - `docs/native/README.md`, one negation line in `.gitignore`, the `conformance` target in `Makefile`.
 - The `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` lists of `native/Cargo.toml` and `native/crates/*/Cargo.toml` (cleanup only, Task 9).
 
-Merge facts this plan relies on (state of `claude/native-rewrite` at `33fea43`, plus the second front-door fix wave that is merged before execution):
+Merge facts this plan relies on (state of `claude/native-rewrite` at `31615f3`, which includes the second front-door fix wave; the plan was replayed on it):
 
 - `omlx/worker/ewp_host.py`: `create_ewp_router(get_pool: Callable[[], EnginePool], keepalive_seconds: float = ..., resolve_sampling: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None) -> APIRouter`, prefix `/_engine/v1`, `include_in_schema=False`. `hello` answers `{"ewp": 1, "host": "python", "pid": os.getpid(), "mlx": mx.__version__, "families": ["*"], "capabilities": [...]}`.
-- `omlx serve --worker --uds PATH --supervisor-pid PID` serves on the Unix socket through `omlx.worker.peer_scope.WorkerConfig`, bound by `omlx.cli._bind_worker_socket(uds, **options) -> (config, sockets)`. With `server.front_door = "native"`, `omlx serve` execs `omlx-server` (same pid), found next to `sys.executable` first and on `PATH` second; the worker socket is `<base>/run/pyhost-<port>.sock`. After the second fix wave the front door has two children, the worker and a hidden reaper that kills the worker's process group when the front door disappears.
+- `omlx serve --worker --uds PATH --supervisor-pid PID` serves on the Unix socket through `omlx.worker.peer_scope.WorkerConfig`, bound by `omlx.cli._bind_worker_socket(uds, **options) -> (config, sockets)`. With `server.front_door = "native"`, `omlx serve` execs `omlx-server` (same pid), found next to `sys.executable` first and on `PATH` second; the worker socket is `<base>/run/pyhost-<port>.sock`. Since the second fix wave the front door may have a second child, a hidden reaper that kills the worker's process group when the front door disappears; process-tree checks in this plan therefore collect every child of the front door instead of assuming one.
 - `omlx-server` prints `Binding server at http://ADDR` and `Starting server at http://ADDR`, answers 404 to any client path under `/_engine`, forwards every other path to the worker.
 - `omlx-conform ewp --uds PATH --model ID` prints one line per check and `ewp conformance: N passed, M skipped, K failed`; exit 0 when nothing failed. `omlx-conform replay --base-url URL [--uds PATH] --goldens FILE --masks FILE [--emit FILE]` prints `DIFF ...` lines and `replay: N exchanges, K with differences`; exit 0 without differences, 1 with.
 - `tests/conformance/native_bin.py`: `native_binary(crate: str) -> Path` (cached; `cargo build --locked -p crate`; skip without cargo, fail on build error).
@@ -1834,7 +1834,7 @@ End the message with your session's attribution trailer lines.
 **Chain:** docs
 **Depends on:** none
 
-Scope item 6 and exit criterion F4. Design B2 freezes the public surface as the committed OpenAPI snapshot (`tests/conformance/goldens/http/openapi.json`, track B); design B3 makes route ownership a table (`native/crates/omlx-server/src/route_table.rs`, track A, generated from the Python app by `tests/test_front_door_routes.py`). This task adds the check that ties the two: every operation (method and path template) of the snapshot has a rule in the table, and every rule has an owner. The table writes FastAPI templates (`/v1/models/{model_id:path}`); OpenAPI drops the converter (`/v1/models/{model_id}`), so the comparison drops it too. Rules are built by `const fn r(...)`, which sets `default: Owner::Python`; the test reads that owner and checks that its row pattern matches every `r(Method::...)` line, so a row the regex misses cannot pass silently. A third test shows that a missing rule is reported by name. At `33fea43` the snapshot has 151 operations on 142 paths and the table 161 rules (it also lists `HEAD` rules and routes outside the schema).
+Scope item 6 and exit criterion F4. Design B2 freezes the public surface as the committed OpenAPI snapshot (`tests/conformance/goldens/http/openapi.json`, track B); design B3 makes route ownership a table (`native/crates/omlx-server/src/route_table.rs`, track A, generated from the Python app by `tests/test_front_door_routes.py`). This task adds the check that ties the two: every operation (method and path template) of the snapshot has a rule in the table, and every rule has an owner. The table writes FastAPI templates (`/v1/models/{model_id:path}`); OpenAPI drops the converter (`/v1/models/{model_id}`), so the comparison drops it too. Rules are built by `const fn r(...)`, which sets `default: Owner::Python`; the test reads that owner and checks that its row pattern matches every `r(Method::...)` line, so a row the regex misses cannot pass silently. A third test shows that a missing rule is reported by name. At `31615f3` the snapshot has 151 operations on 142 paths and the table 161 rules (it also lists `HEAD` rules and routes outside the schema).
 
 **Files:**
 - Create: `tests/conformance/test_integration_routes.py`
@@ -1905,7 +1905,7 @@ def test_a_missing_rule_is_reported():
     assert unowned(operations(), owned) == ["POST /v1/chat/completions"]
 ```
 
-If the snapshot was regenerated after `33fea43` with a different number of operations, take the count from `python -c "import json; s = json.load(open('tests/conformance/goldens/http/openapi.json')); print(sum(m in ('get','put','post','delete','options','head','patch','trace') for p in s['paths'].values() for m in p))"` and put it in `test_every_openapi_operation_has_a_rule`.
+If the snapshot was regenerated after `31615f3` with a different number of operations, take the count from `python -c "import json; s = json.load(open('tests/conformance/goldens/http/openapi.json')); print(sum(m in ('get','put','post','delete','options','head','patch','trace') for p in s['paths'].values() for m in p))"` and put it in `test_every_openapi_operation_has_a_rule`.
 
 - [ ] **Step 2: Run it**
 
@@ -2133,7 +2133,7 @@ End the message with your session's attribution trailer lines.
 
 Scope item 9. The crate manifests were written before the code, and several dependencies were never used; `full` feature sets pull in code nobody calls. This task removes from each crate manifest the dependencies its code does not use, moves dependencies used only by tests to `[dev-dependencies]`, removes from `[workspace.dependencies]` every entry no crate declares any more, and narrows the feature sets of `tokio`, `hyper`, `hyper-util`, `nix` and `tracing-subscriber` to what the code uses. Nothing in `src/` changes.
 
-The list below was found at `33fea43` by grepping every crate for each dependency (`grep -rlw <crate_name> src build.rs`, with `-` written `_`) and confirmed by building and testing the whole workspace, engine crates included, after the change: every `cargo test --workspace` result line `ok` (58 lines), clippy and fmt clean. The second front-door fix wave changes `native/crates/omlx-server/src` before this task runs, so Step 1 re-checks each removal against the code as it is; a dependency that is used by then stays, and a feature the new code needs is added back (the compiler names it).
+The list below was found by grepping every crate for each dependency (`grep -rlw <crate_name> src build.rs`, with `-` written `_`) at `33fea43`, then re-checked on `31615f3` (the merge of the second front-door fix wave, which made `omlx-server` use `tokio_util::sync::CancellationToken` and its tests use `nix::unistd::mkfifo`, `nix::sys::stat` and `tokio::fs`), and confirmed by building and testing the whole workspace, engine crates included, after the change: every `cargo test --workspace` result line `ok`, clippy and fmt clean. If the branch moved again before this task runs, Step 1 re-checks each removal against the code as it is; a dependency that is used by then stays, and a feature the new code needs is added back (the compiler names it).
 
 Running this task changes `native/Cargo.lock` (cargo rewrites it on the first build). Never stage the lockfile: the orchestrator refreshes and commits it after merging. Until then `cargo build --locked` fails in this worktree, so this task verifies with plain `cargo build` and `cargo test`.
 
@@ -2156,7 +2156,7 @@ for pair in omlx-auth:serde omlx-config:serde omlx-config:serde_json omlx-config
   omlx-conform:thiserror omlx-conform:tokio_util omlx-engine:serde omlx-engine:serde_json omlx-ewp:http_body \
   omlx-ewp:tokio_util omlx-ewp:tracing omlx-parse:aho_corasick omlx-parse:memchr omlx-parse:serde \
   omlx-server:omlx_config omlx-server:omlx_ewp omlx-server:futures_util omlx-server:libc omlx-server:serde \
-  omlx-server:serde_json omlx-server:tokio_util omlx-server:tower omlx-web:serde; do
+  omlx-server:serde_json omlx-server:tower omlx-web:serde; do
   c=${pair%%:*}; d=${pair#*:}
   grep -rlw "$d" crates/$c/src crates/$c/build.rs 2>/dev/null | sed "s/^/$pair used in /"
 done
@@ -2167,7 +2167,7 @@ done
 cd ..
 ```
 
-Expected: no output. (`tempfile` of `omlx-config`, `serde_json` of `omlx-engine` and `futures-util` of `omlx-server` are used by tests only; they move to `[dev-dependencies]`, so only their use in `src` is checked.) If a line is printed, for example `omlx-server:libc used in crates/omlx-server/src/supervisor.rs` because the fix wave started using it, keep that dependency where it is and leave it out of Step 2; say so in the task report.
+Expected: no output. (`tempfile` of `omlx-config`, `serde_json` of `omlx-engine` and `futures-util` of `omlx-server` are used by tests only; they move to `[dev-dependencies]`, so only their use in `src` is checked. `tokio-util` of `omlx-server` is used since `31615f3` and is not in the list.) If a line is printed because the code changed after `31615f3`, keep that dependency where it is and leave it out of Step 2; say so in the task report.
 
 - [ ] **Step 2: Edit the crate manifests**
 
@@ -2181,10 +2181,10 @@ In each file, delete the listed lines from the named table (each line has the fo
 | `native/crates/omlx-engine/Cargo.toml` | `serde`, `serde_json` | | `serde_json` (first line of the table) |
 | `native/crates/omlx-ewp/Cargo.toml` | `http-body`, `tokio-util`, `tracing` | | |
 | `native/crates/omlx-parse/Cargo.toml` | `aho-corasick`, `memchr`, `serde` | `proptest` (then delete the empty `[dev-dependencies]` header and the blank line before it) | |
-| `native/crates/omlx-server/Cargo.toml` | `omlx-config`, `omlx-ewp`, `futures-util`, `libc`, `serde`, `serde_json`, `tokio-util`, `tower` | | `futures-util` (first line of the table) |
+| `native/crates/omlx-server/Cargo.toml` | `omlx-config`, `omlx-ewp`, `futures-util`, `libc`, `serde`, `serde_json`, `tower` | | `futures-util` (first line of the table) |
 | `native/crates/omlx-web/Cargo.toml` | `serde` | `similar` | |
 
-After the edit, the dependency tables at `33fea43` plus this change read (fix-wave additions to `omlx-server`, if any, stay too):
+After the edit, the dependency tables at `31615f3` plus this change read:
 
 - `omlx-auth` `[dependencies]`: `base64, hmac, sha1, sha2, subtle, serde_json, thiserror`
 - `omlx-config` `[dependencies]`: `indexmap, thiserror`; `[dev-dependencies]`: `tempfile`
@@ -2192,7 +2192,7 @@ After the edit, the dependency tables at `33fea43` plus this change read (fix-wa
 - `omlx-engine` `[dependencies]`: `omlx-engine-sys, thiserror`; `[dev-dependencies]`: `serde_json, tempfile`
 - `omlx-ewp` `[dependencies]`: `bytes, futures-util, http, http-body-util, percent-encoding, hyper, hyper-util, serde, serde_json, thiserror, tokio, axum`; `[dev-dependencies]`: `tempfile, jsonschema`
 - `omlx-parse` `[dependencies]`: `indexmap, jsonschema, regex, serde_json, thiserror`; no `[dev-dependencies]`
-- `omlx-server` `[dependencies]`: `anyhow, bytes, clap, http, http-body, http-body-util, hyper, hyper-util, nix, percent-encoding, pin-project-lite, rustls, rustls-pki-types, thiserror, tokio, tokio-rustls, tracing, tracing-subscriber`; `[dev-dependencies]`: `futures-util, axum, rcgen, tempfile, tokio-tungstenite`
+- `omlx-server` `[dependencies]`: `anyhow, bytes, clap, http, http-body, http-body-util, hyper, hyper-util, nix, percent-encoding, pin-project-lite, rustls, rustls-pki-types, thiserror, tokio, tokio-rustls, tokio-util, tracing, tracing-subscriber`; `[dev-dependencies]`: `futures-util, axum, rcgen, tempfile, tokio-tungstenite`
 - `omlx-web` `[dependencies]`: `minijinja, serde_json, thiserror, indexmap`; `[dev-dependencies]`: `sha2`
 - `omlx-engine-sys` is unchanged.
 
@@ -2222,7 +2222,7 @@ indexmap = { version = "2.14", features = ["serde"] }
 jsonschema = { version = "0.65", default-features = false }
 libc = "0.2"
 minijinja = { version = "3.1", features = ["json", "preserve_order", "loop_controls", "urlencode"] }
-nix = { version = "0.32", features = ["signal"] }
+nix = { version = "0.32", features = ["fs", "signal"] }
 percent-encoding = "2.3"
 pin-project-lite = "0.2"
 rcgen = "0.14"
@@ -2236,14 +2236,15 @@ sha2 = "0.11"
 subtle = "2.6"
 tempfile = "3.27"
 thiserror = "2.0"
-tokio = { version = "1.54", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = "0.30"
+tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
 
-This removes the path entries of `omlx-auth`, `omlx-config`, `omlx-parse`, `omlx-web` (no crate depends on them) and `aho-corasick`, `memchr`, `proptest`, `similar`, `tokio-util`, `tower`, `tower-http`, `url`; it narrows `hyper` from `full` to `client, http1, server`, `hyper-util` from `full` to `tokio`, `tokio` from `full` to the eight features the code uses, `nix` to `signal`, and drops the unused `env-filter` feature of `tracing-subscriber`. Every other entry is unchanged. If Step 1 kept a dependency, keep its workspace entry too.
+This removes the path entries of `omlx-auth`, `omlx-config`, `omlx-parse`, `omlx-web` (no crate depends on them) and `aho-corasick`, `memchr`, `proptest`, `similar`, `tower`, `tower-http`, `url`; it narrows `hyper` from `full` to `client, http1, server`, `hyper-util` from `full` to `tokio`, `tokio` from `full` to the nine features the code and tests use, `nix` to `fs, signal`, `tokio-util` to no extra feature (only `sync::CancellationToken` is used), and drops the unused `env-filter` feature of `tracing-subscriber`. Every other entry is unchanged. If Step 1 kept a dependency, keep its workspace entry too.
 
 Run: `cd native && used=$(cat crates/*/Cargo.toml | grep -oE "^[a-z0-9_-]+\.workspace = true" | sed 's/\.workspace = true//' | sort -u); for d in $(sed -n '/^\[workspace.dependencies\]/,/^\[profile/p' Cargo.toml | grep -oE "^[a-z0-9_-]+ =" | sed 's/ =//'); do echo "$used" | grep -qx "$d" || echo "unused: $d"; done; cd ..`
 Expected: no output (every workspace entry is declared by some crate).
@@ -2254,7 +2255,7 @@ Run: `cd native && export MLX_ROOT="$(python -c 'import mlx.core, pathlib; print
 Expected: `Finished ...` and no `error` or `warning` line. Plain `cargo build`, not `--locked`: the lockfile is refreshed by the orchestrator. If the build fails with an unresolved item behind a feature (for example ``could not find `graceful` in `server` `` from code the fix wave added), add exactly the feature the error names to that workspace entry and build again; report it.
 
 Run: `cd native && CARGO_BUILD_JOBS=2 cargo test --workspace 2>&1 | grep -E "^test result" | grep -vc "^test result: ok"`
-Expected: `0` (in planning: 58 result lines, all `ok`, the engine crates included because `MLX_ROOT` is exported).
+Expected: `0` (every result line `ok`, the engine crates included because `MLX_ROOT` is exported).
 
 Run: `cd native && cargo build 2>&1 | tail -1` in a shell without `MLX_ROOT`
 Expected: `Finished ...` (the default members still need no MLX).
