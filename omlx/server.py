@@ -2119,6 +2119,71 @@ def get_sampling_params(
     )
 
 
+_SAMPLING_KEYS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "repetition_penalty",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "max_tokens",
+    "xtc_probability",
+    "xtc_threshold",
+)
+
+
+def ewp_sampling(model_id: str, explicit: dict) -> dict:
+    """Complete the sampling of an EWP generation the way the public routes do.
+
+    ``explicit`` holds the sampling fields the generation set. The values the
+    request left out come from the model and global settings through
+    ``get_sampling_params``; ``stop`` and ``seed`` pass through when set.
+    """
+    values = get_sampling_params(
+        explicit.get("temperature"),
+        explicit.get("top_p"),
+        model_id,
+        req_top_k=explicit.get("top_k"),
+        req_repetition_penalty=explicit.get("repetition_penalty"),
+        req_min_p=explicit.get("min_p"),
+        req_presence_penalty=explicit.get("presence_penalty"),
+        req_frequency_penalty=explicit.get("frequency_penalty"),
+        req_max_tokens=explicit.get("max_tokens"),
+    )
+    kwargs = dict(zip(_SAMPLING_KEYS, values, strict=True))
+    for key in ("stop", "seed"):
+        if key in explicit:
+            kwargs[key] = explicit[key]
+    return kwargs
+
+
+def create_worker_app():
+    """Return the ASGI app a worker serves on its Unix socket.
+
+    Paths under ``/_engine`` go to the EWP v1 router; every other request and
+    the lifespan go to ``app``. The front door answers 404 for ``/_engine`` to
+    its clients, so only processes that can open the socket reach the router.
+    """
+    from .worker.ewp_host import create_ewp_router
+
+    engine_host = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    engine_host.include_router(
+        create_ewp_router(
+            lambda: _server_state.engine_pool, resolve_sampling=ewp_sampling
+        )
+    )
+
+    async def worker_app(scope, receive, send):
+        path = scope.get("path", "")
+        if path == "/_engine" or path.startswith("/_engine/"):
+            await engine_host(scope, receive, send)
+        else:
+            await app(scope, receive, send)
+
+    return worker_app
+
+
 def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
     """Drop the scheduler's synthetic think opener from a raw completions chunk.
 

@@ -278,7 +278,9 @@ def _bind_worker_socket(uds: str, **options):
 
     with contextlib.suppress(FileNotFoundError):
         os.unlink(uds)
-    config = WorkerConfig("omlx.server:app", uds=uds, **options)
+    config = WorkerConfig(
+        "omlx.server:create_worker_app", factory=True, uds=uds, **options
+    )
     sock = config.bind_socket()
     # uvicorn opens the socket to every local user; see _front_door_command.
     os.chmod(uds, 0o600)
