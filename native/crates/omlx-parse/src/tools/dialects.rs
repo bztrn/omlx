@@ -496,7 +496,10 @@ fn hermes_call_from_source(src: &str) -> Result<Option<ToolCall>, NotPython> {
         return Ok(None);
     }
     let close = masked.len() - 1;
-    let Some(func_name) = parse_in_payload(&src[..open])?
+    // The element parse stopped at an unsupported construct, never at an
+    // error before it, so a callee text that does not parse is not a name.
+    let Some(func_name) = parse_eval_classified(&src[..open])
+        .ok()
         .as_ref()
         .and_then(hermes_func_name)
     else {
@@ -506,6 +509,7 @@ fn hermes_call_from_source(src: &str) -> Result<Option<ToolCall>, NotPython> {
         return Ok(None);
     };
     let last = items.len() - 1;
+    let sole = items.len() == 1;
     let mut seen_keyword = false;
     let mut seen_double_star = false;
     let mut arguments = PyDict::new();
@@ -539,7 +543,11 @@ fn hermes_call_from_source(src: &str) -> Result<Option<ToolCall>, NotPython> {
             }
             let (value_start, value_end) = strip_bounds(&masked, start + stars, end);
             let value_src = &src[value_start..value_end];
-            if stars > 0 || !named_expression(value_src)? {
+            if stars == 0 && sole {
+                // A sole argument may be a bare generator, which parses as
+                // the comprehension of a one-element list.
+                parse_in_payload(&format!("[{value_src}]"))?;
+            } else if stars > 0 || !named_expression(value_src)? {
                 parse_in_payload(value_src)?;
             }
             continue;

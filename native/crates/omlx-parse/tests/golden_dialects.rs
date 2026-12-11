@@ -119,6 +119,9 @@ fn hermes_list_with_a_syntax_error_in_one_element_gives_no_call() {
         "[f(a=lambda: 1),, g()]",
         "[f(***x, b=lambda: 1)]",
         "[f(None=lambda: 1)]",
+        "[f(a=lambda: 1), g(x for x in y, 1)]",
+        "[f(a=lambda: 1), g(x for x in y,)]",
+        "[f(a=lambda: 1), g(yield)]",
     ] {
         assert_eq!(hermes_calls(payload), None, "{payload}");
     }
@@ -191,6 +194,30 @@ fn hermes_list_with_unsupported_values_keeps_every_call_python_keeps() {
         (
             "[f(a=lambda: 1, b=1 if x else 2)]",
             calls(&[("f", r#"{"a": "lambda: 1", "b": "1 if x else 2"}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1), (x for x in y)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1), (lambda: 2)()]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1), (yield)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1), g(x for x in y)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#), ("g", "{}")]),
+        ),
+        (
+            "[f(a=lambda: 1), x + (lambda: 2)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
+        ),
+        (
+            "[f(a=lambda: 1), g(x)(lambda: 2)]",
+            calls(&[("f", r#"{"a": "lambda: 1"}"#)]),
         ),
     ];
     for (payload, expected) in cases {
