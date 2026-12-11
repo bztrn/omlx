@@ -1,0 +1,110 @@
+{"key": "", "message": "API key must be at least 4 characters", "op": "validate", "valid": false}
+{"fingerprint": "e3b0c442", "key": "", "op": "fingerprint"}
+{"key": "abc", "message": "API key must be at least 4 characters", "op": "validate", "valid": false}
+{"fingerprint": "ba7816bf", "key": "abc", "op": "fingerprint"}
+{"key": "abcd", "message": "", "op": "validate", "valid": true}
+{"fingerprint": "88d4266f", "key": "abcd", "op": "fingerprint"}
+{"key": "sk-golden-123", "message": "", "op": "validate", "valid": true}
+{"fingerprint": "97633b98", "key": "sk-golden-123", "op": "fingerprint"}
+{"key": "ab cd", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "b09c5477", "key": "ab cd", "op": "fingerprint"}
+{"key": "ab\tcd", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "3dc72ed6", "key": "ab\tcd", "op": "fingerprint"}
+{"key": "abcd\n", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "fc4b5fd6", "key": "abcd\n", "op": "fingerprint"}
+{"key": "abc\u0000", "message": "API key must contain only printable characters", "op": "validate", "valid": false}
+{"fingerprint": "dc1114cd", "key": "abc\u0000", "op": "fingerprint"}
+{"key": "abc", "message": "API key must contain only printable characters", "op": "validate", "valid": false}
+{"fingerprint": "1a9ec42a", "key": "abc", "op": "fingerprint"}
+{"key": "abcd\u001c", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "344c2379", "key": "abcd\u001c", "op": "fingerprint"}
+{"key": "abcd", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "c7e81d46", "key": "abcd", "op": "fingerprint"}
+{"key": "abcd ", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "3e0cf076", "key": "abcd ", "op": "fingerprint"}
+{"key": "abcd­", "message": "API key must contain only printable characters", "op": "validate", "valid": false}
+{"fingerprint": "5e554bd9", "key": "abcd­", "op": "fingerprint"}
+{"key": "abcd​", "message": "API key must contain only printable characters", "op": "validate", "valid": false}
+{"fingerprint": "4640bc56", "key": "abcd​", "op": "fingerprint"}
+{"key": "abcd ", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "5ecf0452", "key": "abcd ", "op": "fingerprint"}
+{"key": "abcd　", "message": "API key must not contain whitespace", "op": "validate", "valid": false}
+{"fingerprint": "fc7c872b", "key": "abcd　", "op": "fingerprint"}
+{"key": "café", "message": "API key must contain only ASCII characters", "op": "validate", "valid": false}
+{"fingerprint": "850f7dc4", "key": "café", "op": "fingerprint"}
+{"key": "éééé", "message": "API key must contain only ASCII characters", "op": "validate", "valid": false}
+{"fingerprint": "14cde7c9", "key": "éééé", "op": "fingerprint"}
+{"key": "key😀", "message": "API key must contain only ASCII characters", "op": "validate", "valid": false}
+{"fingerprint": "67d96711", "key": "key😀", "op": "fingerprint"}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "", "verify": false}
+{"compare": true, "expected": "", "op": "verify", "provided": "", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abc", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abc", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abc", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd", "verify": false}
+{"compare": true, "expected": "sk-golden-123", "op": "verify", "provided": "sk-golden-123", "verify": true}
+{"compare": false, "expected": "café", "op": "verify", "provided": "sk-golden-123", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "sk-golden-123", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "ab cd", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "ab cd", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "ab cd", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "ab\tcd", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "ab\tcd", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "ab\tcd", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd\n", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd\n", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd\n", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abc\u0000", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abc\u0000", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abc\u0000", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abc", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abc", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abc", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd\u001c", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd\u001c", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd\u001c", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd ", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd ", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd ", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd­", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd­", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd­", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd​", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd​", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd​", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd ", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd ", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd ", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "abcd　", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "abcd　", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "abcd　", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "café", "verify": false}
+{"compare": true, "expected": "café", "op": "verify", "provided": "café", "verify": true}
+{"compare": false, "expected": "", "op": "verify", "provided": "café", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "éééé", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "éééé", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "éééé", "verify": false}
+{"compare": false, "expected": "sk-golden-123", "op": "verify", "provided": "key😀", "verify": false}
+{"compare": false, "expected": "café", "op": "verify", "provided": "key😀", "verify": false}
+{"compare": false, "expected": "", "op": "verify", "provided": "key😀", "verify": false}
+{"main": "sk-golden-123", "op": "verify_any", "provided": "sk-golden-123", "result": true, "sub_keys": ["sub-one", "", "café"]}
+{"main": "", "op": "verify_any", "provided": "sk-golden-123", "result": false, "sub_keys": ["sub-one", "", "café"]}
+{"main": null, "op": "verify_any", "provided": "sk-golden-123", "result": false, "sub_keys": ["sub-one", "", "café"]}
+{"main": "sk-golden-123", "op": "verify_any", "provided": "sub-one", "result": true, "sub_keys": ["sub-one", "", "café"]}
+{"main": "", "op": "verify_any", "provided": "sub-one", "result": true, "sub_keys": ["sub-one", "", "café"]}
+{"main": null, "op": "verify_any", "provided": "sub-one", "result": true, "sub_keys": ["sub-one", "", "café"]}
+{"main": "sk-golden-123", "op": "verify_any", "provided": "café", "result": true, "sub_keys": ["sub-one", "", "café"]}
+{"main": "", "op": "verify_any", "provided": "café", "result": true, "sub_keys": ["sub-one", "", "café"]}
+{"main": null, "op": "verify_any", "provided": "café", "result": true, "sub_keys": ["sub-one", "", "café"]}
+{"main": "sk-golden-123", "op": "verify_any", "provided": "", "result": false, "sub_keys": ["sub-one", "", "café"]}
+{"main": "", "op": "verify_any", "provided": "", "result": false, "sub_keys": ["sub-one", "", "café"]}
+{"main": null, "op": "verify_any", "provided": "", "result": false, "sub_keys": ["sub-one", "", "café"]}
+{"main": "sk-golden-123", "op": "verify_any", "provided": "nope", "result": false, "sub_keys": ["sub-one", "", "café"]}
+{"main": "", "op": "verify_any", "provided": "nope", "result": false, "sub_keys": ["sub-one", "", "café"]}
+{"main": null, "op": "verify_any", "provided": "nope", "result": false, "sub_keys": ["sub-one", "", "café"]}
