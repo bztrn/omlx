@@ -9,6 +9,7 @@ use crate::py::{PyErr, PyErrKind, PyValue};
 
 pub mod coerce;
 pub mod dialects;
+pub mod gemma4;
 pub mod spans;
 
 /// A parsed tool call. The caller assigns the `call_...` id.
