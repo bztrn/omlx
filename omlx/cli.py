@@ -339,7 +339,8 @@ def serve_command(args):
     process_title.set_process_title()
 
     # A worker serves the native front door, which started it from the same
-    # command line after the steps up to the bind below ran once already.
+    # command line after the steps up to the bind below, except the runtime
+    # activation, ran once already.
     worker = getattr(args, "worker", False)
     if worker:
         _watch_lifeline()
