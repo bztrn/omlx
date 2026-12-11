@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -786,6 +787,16 @@ def test_config_apply_is_reserved_and_routes_stay_out_of_openapi(host_for):
     assert app.openapi()["paths"] == {}
 
 
+def _line_within(stream, seconds: float) -> str:
+    """One line from the stream, or an empty string when none arrives in time."""
+    lines: queue.Queue[str] = queue.Queue()
+    threading.Thread(target=lambda: lines.put(stream.readline()), daemon=True).start()
+    try:
+        return lines.get(timeout=seconds)
+    except queue.Empty:
+        return ""
+
+
 @pytest.fixture
 def tiny_host(socket_dir):
     """The real pool with the tiny model, serving EWP and the public API on one socket.
@@ -802,7 +813,7 @@ def tiny_host(socket_dir):
         text=True,
     )
     try:
-        assert process.stdout.readline() == f"{TINY_HOST_READY}\n"
+        assert _line_within(process.stdout, 120) == f"{TINY_HOST_READY}\n"
         with httpx.Client(
             transport=httpx.HTTPTransport(uds=str(socket)),
             base_url="http://testserver",
