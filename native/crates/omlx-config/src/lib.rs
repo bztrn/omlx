@@ -4,5 +4,6 @@
 pub mod error;
 pub mod pyconv;
 pub mod pyjson;
+pub mod sections;
 
 pub use error::ConfigError;
