@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::headers::{PeerInfo, Scheme};
-use crate::proxy::{ProxyBody, Upstream, json_error};
+use crate::proxy::{ProxyBody, Upstream, json_error, origin_form};
 use crate::routes::{self, Owner, RouteRule};
 
 // uvicorn's default, so as many clients can wait while the engine host starts.
@@ -108,7 +108,15 @@ impl FrontDoor {
         self
     }
 
-    pub async fn handle(&self, request: Request<Incoming>, info: PeerInfo) -> Response<ProxyBody> {
+    pub async fn handle(
+        &self,
+        mut request: Request<Incoming>,
+        info: PeerInfo,
+    ) -> Response<ProxyBody> {
+        let Some(target) = origin_form(request.uri()) else {
+            return json_error(StatusCode::BAD_REQUEST, "Bad Request");
+        };
+        *request.uri_mut() = target;
         // The engine host matches routes on the decoded path, so the checks here do too.
         let path = percent_decode_str(request.uri().path()).decode_utf8_lossy();
         if path == "/_engine" || path.starts_with("/_engine/") {

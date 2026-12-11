@@ -312,3 +312,35 @@ async fn a_health_probe_gives_up_on_a_silent_socket() {
         .unwrap();
     assert!(!answered);
 }
+
+#[tokio::test]
+async fn a_target_not_in_origin_form_is_refused_without_forwarding() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let host = host(Router::new().fallback(move |request: Request| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        echo(request)
+    }));
+    let address = door(&host.socket, BUILTIN, None).await;
+    for request in [
+        "CONNECT evil.test:443 HTTP/1.1\r\nhost: evil.test:443\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nhost: testserver\r\n\r\n",
+    ] {
+        let answer = read_answer(&mut send(address, request).await).await;
+        assert_eq!(
+            (answer.status, answer.body.as_str()),
+            (400, "{\"detail\":\"Bad Request\"}"),
+            "{request}"
+        );
+        assert_eq!(answer.header("content-type"), ["application/json"]);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let absolute = "GET http://example.test/echo?q=1 HTTP/1.1\r\nhost: example.test\r\n\r\n";
+    let answer = read_answer(&mut send(address, absolute).await).await;
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (200, "GET /echo?q=1 HTTP/1.1\n")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

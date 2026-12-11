@@ -88,9 +88,9 @@ impl Upstream {
         self
     }
 
-    /// Forward one request and stream the answer back. Each request gets its own
-    /// connection, which closes as soon as the client goes away, so the engine
-    /// host sees the disconnect.
+    /// Forward one request, whose target is in origin form, and stream the answer
+    /// back. Each request gets its own connection, which closes as soon as the client
+    /// goes away, so the engine host sees the disconnect.
     pub async fn forward(
         &self,
         mut request: Request<Incoming>,
@@ -98,7 +98,6 @@ impl Upstream {
     ) -> Response<ProxyBody> {
         let upgrade =
             headers::is_upgrade(request.headers()).then(|| hyper::upgrade::on(&mut request));
-        *request.uri_mut() = origin_form(request.uri());
         headers::prepare_request(request.headers_mut(), &info);
 
         let Ok((mut sender, connection)) = self.connect().await else {
@@ -188,10 +187,18 @@ where
     }
 }
 
-fn origin_form(uri: &Uri) -> Uri {
-    uri.path_and_query()
+/// The request target in origin form: an absolute-form target loses its scheme and
+/// authority. `None` for a target that has no origin form, such as the authority form
+/// of CONNECT or the asterisk form.
+pub fn origin_form(uri: &Uri) -> Option<Uri> {
+    let target = uri.path_and_query();
+    if uri.scheme().is_some() {
+        let path = target.and_then(|target| Uri::try_from(target.as_str()).ok());
+        return Some(path.unwrap_or_else(|| Uri::from_static("/")));
+    }
+    target
+        .filter(|target| target.as_str().starts_with('/'))
         .and_then(|target| Uri::try_from(target.as_str()).ok())
-        .unwrap_or_else(|| Uri::from_static("/"))
 }
 
 fn empty() -> ProxyBody {
