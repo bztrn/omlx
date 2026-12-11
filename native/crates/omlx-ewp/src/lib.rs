@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Engine Worker Protocol v1: wire types, client, server helpers and a fake host.
 
+pub mod client;
+pub mod server;
 pub mod sse;
 pub mod types;
 
