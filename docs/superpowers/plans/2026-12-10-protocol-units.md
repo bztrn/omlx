@@ -5212,6 +5212,8 @@ MSG
 
 **Purpose:** run the exit criterion of `.superpowers/tracks.md`, Track D, on the merged branch: "E8 (every golden case equal with exact values; for the streaming units, at least 2,000 random chunkings per input corpus recorded from Python produce identical segment sequences in Rust)". This task writes no code. If a step fails, stop and report the failing command and its output; do not edit sources to make it pass.
 
+**Amendment (after the review fixes):** the fix wave added reference cases and tests, so the counts below changed: the goldens hold 5,535 records, and the per-binary counts are `golden_dialects` 11, `golden_parse` 7, `golden_spans` 9, `py_core` 10, `py_expr` 5 (the others as listed).
+
 - [ ] **Step 1: Confirm the goldens are unchanged and reproducible.** From the repo root, with the venv active:
 
 Run: `git status --porcelain tests/conformance/goldens/unit native/crates/omlx-parse && wc -l tests/conformance/goldens/unit/*/*.jsonl | tail -1`
