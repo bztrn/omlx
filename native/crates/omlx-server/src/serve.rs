@@ -65,7 +65,6 @@ pub struct FrontDoor {
     connections: Arc<watch::Sender<usize>>,
 }
 
-/// Counts one client connection as open until it is dropped.
 struct Open(Arc<watch::Sender<usize>>);
 
 impl Drop for Open {
@@ -211,14 +210,12 @@ async fn connection(
     Ok(())
 }
 
-/// The requests of one client connection: how many are being answered, and how many began.
 #[derive(Clone, Copy, Debug, Default)]
 struct Activity {
     answering: usize,
     begun: u64,
 }
 
-/// Counts one request as being answered until its response body is dropped.
 struct Answering(Arc<watch::Sender<Activity>>);
 
 impl Answering {
@@ -265,9 +262,8 @@ impl<B: Body> Body for Answer<B> {
     }
 }
 
-/// Resolve once no request has begun for `limit` after the last response ended.
-/// Before the first request the header read timeout applies instead, as with uvicorn.
 async fn idle(mut activity: watch::Receiver<Activity>, limit: Duration) {
+    // Before the first request only the header read timeout applies, as with uvicorn.
     loop {
         let quiet = activity
             .wait_for(|state| state.begun > 0 && state.answering == 0)

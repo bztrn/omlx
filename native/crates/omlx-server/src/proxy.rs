@@ -168,13 +168,13 @@ impl Upstream {
     }
 }
 
-/// Carry bytes both ways until either side ends; then close both. What was read from
-/// the ending side is delivered first. There is nobody to report an error to.
 async fn tunnel<C, H>(client: C, host: H)
 where
     C: AsyncRead + AsyncWrite,
     H: AsyncRead + AsyncWrite,
 {
+    // The first side to end closes both, once what was read from it is delivered.
+    // There is nobody to report an error to.
     let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let (mut host_reader, mut host_writer) = tokio::io::split(host);
     tokio::select! {

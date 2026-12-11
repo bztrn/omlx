@@ -63,7 +63,6 @@ fn level(name: &str) -> Level {
     }
 }
 
-/// Stop accepting and ask the open client connections to close.
 fn stop_accepting(accepting: &mut Vec<JoinHandle<()>>, door: &FrontDoor) {
     for task in accepting.drain(..) {
         task.abort();
@@ -71,7 +70,6 @@ fn stop_accepting(accepting: &mut Vec<JoinHandle<()>>, door: &FrontDoor) {
     door.shut_down();
 }
 
-/// Give the client connections time to deliver what the host already answered.
 async fn drain(door: &FrontDoor) {
     let _ = tokio::time::timeout(DRAIN, door.closed()).await;
 }

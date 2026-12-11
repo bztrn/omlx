@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{Message as HostMessage, WebSocketUpgrade};
@@ -12,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use omlx_server::routes::BUILTIN;
+use omlx_server::serve::Timeouts;
 use omlx_server::tls::{self, TlsError};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
@@ -20,7 +22,7 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-use common::{PATIENCE, door, host, read_answer, read_until};
+use common::{PATIENCE, door, door_with, host, read_answer, read_until};
 
 fn scheme(headers: &HeaderMap) -> String {
     headers["x-omlx-scheme"].to_str().unwrap().to_owned()
@@ -198,4 +200,26 @@ async fn unusable_tls_files_are_named() {
         tls::acceptor(&certificate, &key),
         Err(TlsError::Identity(_))
     ));
+}
+
+#[tokio::test]
+async fn a_tls_client_without_a_hello_is_closed_after_the_handshake_timeout() {
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let (certificate, key) = (
+        directory.path().join("cert.pem"),
+        directory.path().join("key.pem"),
+    );
+    std::fs::write(&certificate, identity.cert.pem()).unwrap();
+    std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
+    let acceptor = tls::acceptor(&certificate, &key).unwrap();
+
+    let host = host(Router::new());
+    let timeouts = Timeouts {
+        tls_handshake: Duration::from_millis(200),
+        ..Timeouts::default()
+    };
+    let address = door_with(&host.socket, BUILTIN, Some(acceptor), timeouts).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    assert_eq!(rest(&mut stream).await, "");
 }
