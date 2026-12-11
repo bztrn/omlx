@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::Router;
 use omlx_server::proxy::Upstream;
 use omlx_server::routes::RouteRule;
-use omlx_server::serve::{self, FrontDoor};
+use omlx_server::serve::{self, FrontDoor, Timeouts};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UnixListener;
@@ -45,9 +45,19 @@ pub async fn door(
     rules: &'static [RouteRule],
     tls: Option<TlsAcceptor>,
 ) -> SocketAddr {
+    door_with(socket, rules, tls, Timeouts::default()).await
+}
+
+/// Start a front door for `socket` on a free loopback port with the given timeouts.
+pub async fn door_with(
+    socket: &Path,
+    rules: &'static [RouteRule],
+    tls: Option<TlsAcceptor>,
+    timeouts: Timeouts,
+) -> SocketAddr {
     let listener = serve::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let door = Arc::new(FrontDoor::new(Upstream::new(socket), rules));
+    let door = Arc::new(FrontDoor::new(Upstream::new(socket), rules).with_timeouts(timeouts));
     tokio::spawn(serve::accept(listener, tls, door));
     address
 }
