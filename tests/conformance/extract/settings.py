@@ -196,7 +196,7 @@ def section_case(section: str, payload: str) -> dict:
         case["output"] = json.dumps(
             cls.from_dict(json.loads(payload)).to_dict(), indent=2
         )
-    except Exception as exc:  # noqa: BLE001 - the error class is the recorded result
+    except Exception as exc:
         case["error"] = _error_name(exc)
     return case
 
@@ -221,17 +221,17 @@ def file_case(text: str) -> dict:
         settings = GlobalSettings(base_path=Path("/nonexistent-omlx-base"))
         try:
             settings._load_from_file(source)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             case["load_error"] = _error_name(exc)
             return case
         case["corrupt"] = not source.exists()
     try:
         case["output"] = _serialized(settings)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         case["output_error"] = _error_name(exc)
     try:
         case["errors"] = [_canonical_message(m) for m in settings.validate()]
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         case["validate_error"] = _error_name(exc)
     case["saved"] = saved_output(text)
     return case
@@ -257,13 +257,13 @@ def saved_output(text: str) -> str | None:
                 settings.cache.get_ssd_cache_dir(base),
                 *settings.model.get_model_dirs(base),
             ]
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
         if not all(_inside(path, base) for path in touched):
             return None
         try:
             settings.save()
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
         return (
             (base / "settings.json")
@@ -290,7 +290,7 @@ def patch_case(op: str, before: str | None) -> dict:
                 )
             path = base / "settings.json"
             case["after"] = path.read_text(encoding="utf-8") if path.exists() else None
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             case["error"] = _error_name(exc)
     return case
 
@@ -306,20 +306,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args(argv)
+    disabled = logging.root.manager.disable
+    removed = {k: v for k, v in os.environ.items() if k.startswith("OMLX_")}
     logging.disable(logging.CRITICAL)
-    for name in [k for k in os.environ if k.startswith("OMLX_")]:
+    for name in removed:
         del os.environ[name]
-
-    inputs = capture_inputs()
-    sections = [section_case(s, p) for kind, s, p in inputs if kind == "section"]
-    files = [file_case(p) for kind, _, p in inputs if kind == "file"]
-    befores = [json.loads(p) for kind, _, p in inputs if kind == "auth_patch"]
-    patches = [patch_case("ensure_inference_auth_setting", b) for b in befores]
-    patches += [patch_case("save_setting", b) for b in befores]
-    write_jsonl(args.out / "sections.jsonl", sections)
-    write_jsonl(args.out / "files.jsonl", files)
-    write_jsonl(args.out / "patches.jsonl", patches)
-    return 0
+    try:
+        inputs = capture_inputs()
+        sections = [section_case(s, p) for kind, s, p in inputs if kind == "section"]
+        files = [file_case(p) for kind, _, p in inputs if kind == "file"]
+        befores = [json.loads(p) for kind, _, p in inputs if kind == "auth_patch"]
+        patches = [patch_case("ensure_inference_auth_setting", b) for b in befores]
+        patches += [patch_case("save_setting", b) for b in befores]
+        write_jsonl(args.out / "sections.jsonl", sections)
+        write_jsonl(args.out / "files.jsonl", files)
+        write_jsonl(args.out / "patches.jsonl", patches)
+        return 0
+    finally:
+        os.environ.update(removed)
+        logging.disable(disabled)
 
 
 if __name__ == "__main__":

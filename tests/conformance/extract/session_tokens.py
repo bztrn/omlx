@@ -223,9 +223,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args(argv)
-    write_jsonl(args.out / "sign.jsonl", sign_cases())
-    write_jsonl(args.out / "verify.jsonl", verify_cases())
-    write_jsonl(args.out / "api_keys.jsonl", api_key_cases())
+    secret = os.environ.get("OMLX_SECRET_KEY")
+    try:
+        write_jsonl(args.out / "sign.jsonl", sign_cases())
+        write_jsonl(args.out / "verify.jsonl", verify_cases())
+        write_jsonl(args.out / "api_keys.jsonl", api_key_cases())
+    finally:
+        if secret is not None:
+            os.environ["OMLX_SECRET_KEY"] = secret
     return 0
 
 
