@@ -349,6 +349,31 @@ static void half_precision_models_keep_their_cache_dtype() {
   }
 }
 
+static void mixed_dtype_models_are_refused() {
+  namespace fs = std::filesystem;
+  namespace mx = mlx::core;
+  fs::path dir = fs::temp_directory_path() / "omlx-engine-contract-mixed";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  fs::copy_file(golden_path("model/config.json"), dir / "config.json");
+  std::unordered_map<std::string, mx::array> weights;
+  for (auto& [name, value] : mx::load_safetensors(golden_path("model/model.safetensors")).first) {
+    bool norm = name.ends_with("norm.weight");
+    weights.insert_or_assign(name, norm ? value : mx::astype(value, mx::bfloat16));
+  }
+  mx::save_safetensors((dir / "model.safetensors").string(), weights);
+
+  std::string path = dir.string();
+  omlx_load_params params{sizeof(omlx_load_params), 0, path.c_str()};
+  omlx_engine* engine = nullptr;
+  CHECK_STATUS(omlx_engine_load(&params, &engine), OMLX_UNSUPPORTED);
+  CHECK(engine == nullptr);
+  CHECK(std::strcmp(omlx_last_error(),
+                    "weight model.layers.0.input_layernorm.weight is float32 but the embedding "
+                    "is bfloat16") == 0);
+  fs::remove_all(dir);
+}
+
 int main() {
   runtime_calls_work_without_an_engine();
   load_reports_bad_model_directories();
@@ -358,6 +383,7 @@ int main() {
   corrupt_blocks_are_rejected();
   payloads_outlive_the_engine_on_another_thread();
   half_precision_models_keep_their_cache_dtype();
+  mixed_dtype_models_are_refused();
   std::puts("test_engine_contract ok");
   return 0;
 }
