@@ -154,7 +154,7 @@ LlamaModel::LlamaModel(LlamaConfig config, nn::Embedding embed, std::vector<Bloc
       norm_(std::move(norm)),
       lm_head_(std::move(lm_head)),
       rope_{config.head_dim, config.rope_traditional, config.rope_theta, config.rope_scale},
-      scale_(1.0f / std::sqrt(static_cast<float>(config.head_dim))) {}
+      scale_(static_cast<float>(std::pow(static_cast<double>(config.head_dim), -0.5))) {}
 
 LlamaModel LlamaModel::load(const std::string& model_dir) {
   namespace fs = std::filesystem;
