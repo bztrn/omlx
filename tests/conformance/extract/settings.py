@@ -13,6 +13,7 @@ feeds to omlx.settings, so the goldens follow the test inputs.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -79,10 +80,8 @@ def pytest_configure(config):
         original = cls.from_dict.__func__
 
         def from_dict(klass, data, _original=original, _name=name):
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 _captured.append(("section", _name, json.dumps(data)))
-            except (TypeError, ValueError):
-                pass
             return _original(klass, data)
 
         cls.from_dict = classmethod(from_dict)
@@ -90,10 +89,8 @@ def pytest_configure(config):
     original_load = module.GlobalSettings._load_from_file
 
     def load_from_file(self, path):
-        try:
+        with contextlib.suppress(OSError, UnicodeDecodeError):
             _captured.append(("file", "", path.read_text(encoding="utf-8")))
-        except (OSError, UnicodeDecodeError):
-            pass
         return original_load(self, path)
 
     module.GlobalSettings._load_from_file = load_from_file
@@ -101,10 +98,8 @@ def pytest_configure(config):
     original_save = module.GlobalSettings._save_data
 
     def save_data(self, data):
-        try:
+        with contextlib.suppress(TypeError, ValueError):
             _captured.append(("file", "", json.dumps(data, indent=2)))
-        except (TypeError, ValueError):
-            pass
         return original_save(self, data)
 
     module.GlobalSettings._save_data = save_data
@@ -150,13 +145,27 @@ def capture_inputs() -> list[tuple[str, str, str]]:
         env["PYTHONHASHSEED"] = "0"
         subprocess.run(
             [
-                sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n", "0", "-q",
-                "-p", "tests.conformance.extract.settings",
-                f"--settings-capture={target}", "tests/test_settings.py",
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "no:cacheprovider",
+                "-n",
+                "0",
+                "-q",
+                "-p",
+                "tests.conformance.extract.settings",
+                f"--settings-capture={target}",
+                "tests/test_settings.py",
             ],
-            cwd=REPO_ROOT, env=env, check=True, stdout=subprocess.DEVNULL,
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            stdout=subprocess.DEVNULL,
         )
-        rows = [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines()]
+        rows = [
+            json.loads(line) for line in target.read_text(encoding="utf-8").splitlines()
+        ]
     seen: set[tuple[str, str, str]] = set()
     inputs = []
     for kind, section, payload in rows:
@@ -184,7 +193,9 @@ def section_case(section: str, payload: str) -> dict:
     cls = getattr(module, dict(SECTION_CLASSES)[section])
     case = {"section": section, "input": payload}
     try:
-        case["output"] = json.dumps(cls.from_dict(json.loads(payload)).to_dict(), indent=2)
+        case["output"] = json.dumps(
+            cls.from_dict(json.loads(payload)).to_dict(), indent=2
+        )
     except Exception as exc:  # noqa: BLE001 - the error class is the recorded result
         case["error"] = _error_name(exc)
     return case
@@ -236,7 +247,9 @@ def saved_output(text: str) -> str | None:
             json.loads(text)
         except ValueError:
             return None
-        (base / "settings.json").write_text(text.replace(BASE_TOKEN, str(base)), encoding="utf-8")
+        (base / "settings.json").write_text(
+            text.replace(BASE_TOKEN, str(base)), encoding="utf-8"
+        )
         try:
             settings = GlobalSettings.load(base_path=base)
             touched = [
@@ -252,7 +265,11 @@ def saved_output(text: str) -> str | None:
             settings.save()
         except Exception:  # noqa: BLE001
             return None
-        return (base / "settings.json").read_text(encoding="utf-8").replace(str(base), BASE_TOKEN)
+        return (
+            (base / "settings.json")
+            .read_text(encoding="utf-8")
+            .replace(str(base), BASE_TOKEN)
+        )
 
 
 def patch_case(op: str, before: str | None) -> dict:
@@ -268,7 +285,9 @@ def patch_case(op: str, before: str | None) -> dict:
             if op == "ensure_inference_auth_setting":
                 settings.ensure_inference_auth_setting()
             else:
-                settings.save_setting("integrations", "latest_transformers_enabled", False)
+                settings.save_setting(
+                    "integrations", "latest_transformers_enabled", False
+                )
             path = base / "settings.json"
             case["after"] = path.read_text(encoding="utf-8") if path.exists() else None
         except Exception as exc:  # noqa: BLE001

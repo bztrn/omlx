@@ -59,8 +59,8 @@ def render_all() -> list[tuple[dict, str]]:
             custom_theme=lambda: state["custom_theme"],
         )
     )
-    routes.templates.env.globals["static"] = (
-        lambda path: f"/admin/static/{path}?v={STATIC_VERSION}"
+    routes.templates.env.globals["static"] = lambda path: (
+        f"/admin/static/{path}?v={STATIC_VERSION}"
     )
     request = Request(
         {
