@@ -1,5 +1,4 @@
 # Front Door Implementation Plan
-DRAFT - tasks being written
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -58,6 +57,11 @@ The five failure modes most likely to bite a person running the front door, each
 3. **A disconnect that the engine never hears about.** A client that closes mid-stream, or before the first byte of the answer, must close the upstream connection so uvicorn reports `http.disconnect` and the generation is aborted. Tests: `closing_the_client_mid_stream_closes_the_host_connection`, `closing_the_client_before_the_answer_closes_the_host_connection` (Task 3).
 4. **An orphaned worker.** `kill -9` of the front door must end the worker (lifeline EOF), and a worker exit must end the front door with the same code or signal so the app's restart budget is unchanged. Tests: `the_host_reads_end_of_file_when_the_front_door_is_killed`, `the_exit_code_of_the_host_becomes_the_exit_code`, `a_signal_that_ends_the_host_ends_the_front_door_the_same_way` (Task 5), `test_lifeline_eof_exits_the_worker` (Task 7).
 5. **A world-reachable worker socket.** The worker trusts the peer headers, so only this user may connect: `<base>/run` must be mode 0700 and the socket 0600, and a stale socket file from a crash must not block the bind. Tests: `test_front_door_command_creates_a_private_run_directory`, `test_worker_socket_is_private_and_replaces_a_stale_file` (Task 7).
+
+Merge notes for other tracks (not exercised by this plan's tests):
+
+- Task 6 adds `server.front_door` to `ServerSettings`, so `settings.json` written by Python gains `"front_door": "python"` after `gpu_keep_warm_idle_window`. Track C's settings goldens (E5) and `omlx-config` were recorded without it; after merging both tracks, rerun track C's extractor and teach `omlx-config` the field.
+- Track F mounts EWP under `/_engine/v1` in worker mode; the front door already answers 404 for that prefix to clients, so only `omlx-conform` reaches it, over the socket.
 
 ---
 
@@ -3975,8 +3979,18 @@ exit code after SIGTERM: 143
 
 - [ ] **Step 6: The rest of the Python suite is unchanged**
 
-Run: `python -m pytest -p no:cacheprovider -n 4 -q tests apps/omlx-web/tests 2>&1 | grep -E '^(FAILED|ERROR)|passed|failed' > .superpowers/sdd/front-door/full.txt; tail -1 .superpowers/sdd/front-door/full.txt`
-Expected: FULL_SUITE_EXPECTATION
+Run the default suite on this commit and on the commit the track branched from, and compare the failing node ids (some tests fail on Linux at the base already; this track must add none):
+
+```bash
+base=$(git merge-base HEAD eb928ec)
+ref=$(mktemp -d)
+git archive "$base" | tar -x -C "$ref"
+python -m pytest -p no:cacheprovider -n 4 -q tests apps/omlx-web/tests 2>&1 | grep -E '^(FAILED|ERROR) ' | sed 's/ - .*//' | sort > .superpowers/sdd/front-door/failing-head.txt
+(cd "$ref" && python -m pytest -p no:cacheprovider -n 4 -q tests apps/omlx-web/tests 2>&1 | grep -E '^(FAILED|ERROR) ' | sed 's/ - .*//' | sort) > .superpowers/sdd/front-door/failing-base.txt
+comm -23 .superpowers/sdd/front-door/failing-head.txt .superpowers/sdd/front-door/failing-base.txt
+```
+
+Expected: the last command prints nothing (no test fails here that passes at the base). Each run takes tens of minutes on this machine.
 
 - [ ] **Step 7: Record the result**
 
