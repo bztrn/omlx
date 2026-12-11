@@ -19,6 +19,7 @@ use axum::routing::{any, get};
 use futures_util::stream;
 use omlx_server::proxy::Upstream;
 use omlx_server::routes::{BUILTIN, Owner, RouteGroup, RouteRule};
+use omlx_server::serve::{self, FrontDoor};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, oneshot};
@@ -343,4 +344,41 @@ async fn a_target_not_in_origin_form_is_refused_without_forwarding() {
         (200, "GET /echo?q=1 HTTP/1.1\n")
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn peer_headers_on_a_dual_stack_listener_match_the_python_server() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: this machine has no IPv6 loopback");
+        return;
+    }
+    let host = host(app());
+    let listener = serve::bind("[::]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let front = Arc::new(FrontDoor::new(Upstream::new(&host.socket), BUILTIN));
+    tokio::spawn(serve::accept(listener, None, front));
+    // uvicorn on [::] reports these hosts for the client and the server of the
+    // connection: getnameinfo text of the accepted socket's addresses.
+    for (target, text) in [("127.0.0.1", "::ffff:127.0.0.1"), ("[::1]", "::1")] {
+        let mut stream = send(
+            format!("{target}:{port}").parse().unwrap(),
+            "GET /headers HTTP/1.1\r\nhost: testserver\r\n\r\n",
+        )
+        .await;
+        let client = stream.local_addr().unwrap().port();
+        let answer = read_answer(&mut stream).await;
+        let lines: Vec<&str> = answer
+            .body
+            .lines()
+            .filter(|line| line.starts_with("x-omlx-local") || line.starts_with("x-omlx-peer"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("x-omlx-local: [{text}]:{port}"),
+                format!("x-omlx-peer: [{text}]:{client}"),
+            ],
+            "{target}"
+        );
+    }
 }
