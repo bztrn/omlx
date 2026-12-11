@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI, Request
 
 from tests.conformance.recorder import (
+    GOLDEN_DIR,
     OPENAPI_SNAPSHOT,
     REPO_ROOT,
     openapi_snapshot,
@@ -172,4 +173,30 @@ def test_replay_of_a_fresh_recording_has_no_difference(socket_dir):
     assert diffs[0].endswith(
         '::test_two_calls #0 GET /text?x=1: body /word: golden "hullo" != actual "hello"'
     )
+    assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
+
+
+@needs_conform
+def test_replay_of_the_committed_goldens_has_no_difference():
+    result = replay(GOLDEN_DIR, "tests/test_sse_keepalive.py")
+    assert result.returncode == 0, result.stdout
+    assert "omlx-http-replay: 2 exchanges, 0 differences" in result.stdout
+
+
+@needs_conform
+def test_replay_reports_a_seeded_mutation(socket_dir):
+    golden = (GOLDEN_DIR / "test_sse_keepalive.jsonl").read_text(encoding="utf-8")
+    assert golden.count('\\"content\\":\\"Hi\\"') == 1
+    (socket_dir / "test_sse_keepalive.jsonl").write_text(
+        golden.replace('\\"content\\":\\"Hi\\"', '\\"content\\":\\"Ho\\"'),
+        encoding="utf-8",
+    )
+    result = replay(socket_dir, "tests/test_sse_keepalive.py")
+    assert result.returncode == 1, result.stdout
+    diffs = [line for line in result.stdout.splitlines() if line.startswith("DIFF")]
+    assert diffs == [
+        "DIFF tests/test_sse_keepalive.py::TestStreamingRoutesShareKeepaliveIdentity"
+        "::test_chat_completion_stream #0 POST /v1/chat/completions: stream event 2 "
+        '(message): text at /choices/0/delta/content golden "Ho there" != actual "Hi there"'
+    ]
     assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
