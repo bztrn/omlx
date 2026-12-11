@@ -2592,6 +2592,17 @@
             ],
             "title": "Embedding Batch Size"
           },
+          "front_door": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Front Door"
+          },
           "gdn_sidecar_precision": {
             "anyOf": [
               {
@@ -10575,7 +10586,7 @@
     },
     "/admin/api/server/restart": {
       "post": {
-        "description": "Trigger a server restart via the menubar supervisor.\n\nThe handler does not perform the restart itself — it returns 202 and\nschedules ``os.kill(os.getpid(), SIGTERM)`` 500ms after the response\nis queued. The menubar app's ``ServerManager._health_check_loop``\ndetects the process exit and respawns the server with a short\nbackoff (~5s).\n\nGated by the ``OMLX_SUPERVISED`` environment variable so plain\n``omlx serve`` (no supervisor) returns 503 rather than killing the\nserver with no respawn path.",
+        "description": "Trigger a server restart via the menubar supervisor.\n\nThe handler does not perform the restart itself — it returns 202 and\nschedules a SIGTERM to the server pid 500ms after the response\nis queued. The menubar app's ``ServerManager._health_check_loop``\ndetects the process exit and respawns the server with a short\nbackoff (~5s).\n\nGated by the ``OMLX_SUPERVISED`` environment variable so plain\n``omlx serve`` (no supervisor) returns 503 rather than killing the\nserver with no respawn path.",
         "operationId": "restart_server_admin_api_server_restart_post",
         "responses": {
           "200": {

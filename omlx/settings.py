@@ -192,6 +192,11 @@ def burst_decode_env(mode: str) -> dict[str, str]:
     }
 
 
+# Who owns the listening sockets: this process, or the omlx-server front door
+# with this process as its worker.
+FRONT_DOORS = ("python", "native")
+
+
 @dataclass
 class ServerSettings:
     """Server configuration settings."""
@@ -224,6 +229,8 @@ class ServerSettings:
     # 5 minutes). A client that talks to the server less often than this pays
     # the first-command stall on every request; raise it to cover that gap.
     gpu_keep_warm_idle_window: float = 300.0
+    # One of FRONT_DOORS; read when the server starts.
+    front_door: str = "python"
 
     def max_audio_upload_bytes(self) -> int:
         """Configured audio upload limit in bytes. Non-positive sizes raise ValueError."""
@@ -276,6 +283,7 @@ class ServerSettings:
             gpu_keep_warm_idle_window=float(
                 data.get("gpu_keep_warm_idle_window", 300.0)
             ),
+            front_door=data.get("front_door", "python"),
         )
 
 
@@ -1884,6 +1892,12 @@ class GlobalSettings:
             errors.append(
                 f"Invalid sse_keepalive_mode: {self.server.sse_keepalive_mode} "
                 f"(must be one of {valid_keepalive_modes})"
+            )
+
+        if self.server.front_door not in FRONT_DOORS:
+            errors.append(
+                f"Invalid front_door: {self.server.front_door} "
+                f"(must be one of {list(FRONT_DOORS)})"
             )
 
         try:
