@@ -6,4 +6,5 @@ pub mod proxy;
 mod route_table;
 pub mod routes;
 pub mod serve;
+pub mod supervisor;
 pub mod tls;

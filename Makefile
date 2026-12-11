@@ -5,7 +5,7 @@ KERNEL_BUILD_DEPS = $(shell $(PYTHON) -c "import tomllib; \
 	reqs = tomllib.load(open('pyproject.toml', 'rb'))['build-system']['requires']; \
 	print(' '.join(repr(r) for r in reqs if r.startswith(('setuptools', 'cmake', 'nanobind'))))")
 
-.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app
+.PHONY: install install-no-kernels mcp dev dev-no-kernels kernels clean-kernels web app native
 
 # Editable install of the server and the web UI, then the native custom kernels.
 install: install-no-kernels
@@ -48,3 +48,9 @@ web:
 # Build a runnable macOS app bundle with freshly compiled native custom kernels.
 app:
 	apps/omlx-mac/Scripts/build.sh release --with-custom-kernel
+
+# Build the native front door and install it next to the Python interpreter, where
+# `omlx serve` looks for it when server.front_door is native. Needs a Rust toolchain.
+native:
+	cd native && cargo build --release -p omlx-server
+	cp native/target/release/omlx-server "$$($(PYTHON) -c 'import pathlib, sys; print(pathlib.Path(sys.executable).parent)')/omlx-server"
