@@ -196,14 +196,57 @@ pub fn json_value_end(text: &str, start: usize) -> Option<usize> {
     Some(text.get(..end)?.chars().count())
 }
 
+/// `len(text) - idx` in code points for byte offsets of one text. The text is
+/// counted once and each query counts on from the previous offset, so a caller
+/// that walks forward through the envelopes of a text pays for it once.
+pub struct SuffixChars<'a> {
+    text: &'a str,
+    total: Option<usize>,
+    byte: usize,
+    before: usize,
+}
+
+impl<'a> SuffixChars<'a> {
+    pub fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            total: None,
+            byte: 0,
+            before: 0,
+        }
+    }
+
+    /// Code points from byte offset `idx`, a char boundary of the text, to its end.
+    pub fn from(&mut self, idx: usize) -> usize {
+        let text = self.text;
+        let total = *self.total.get_or_insert_with(|| text.chars().count());
+        if idx < self.byte {
+            self.byte = 0;
+            self.before = 0;
+        }
+        self.before += text.get(self.byte..idx).map_or(0, |s| s.chars().count());
+        self.byte = idx;
+        total - self.before
+    }
+}
+
 /// `_json_value_end` on byte offsets.
 pub fn json_value_end_bytes(text: &str, start: usize) -> Option<usize> {
+    json_value_end_counted(text, start, &mut SuffixChars::new(text))
+}
+
+// `_json_value_end` on byte offsets, with the suffix length taken from `chars`.
+fn json_value_end_counted(text: &str, start: usize, chars: &mut SuffixChars) -> Option<usize> {
     let idx = skip_ws(text, start);
     if !matches!(text.as_bytes().get(idx), Some(b'{' | b'[')) {
         return None;
     }
+    // A code point takes at most four bytes, so past four times the limit the
+    // suffix is too long without counting.
     let remaining = text.len() - idx;
-    if remaining > MAX_BOUNDARY_SCAN && text.get(idx..)?.chars().count() > MAX_BOUNDARY_SCAN {
+    if remaining > MAX_BOUNDARY_SCAN
+        && (remaining > 4 * MAX_BOUNDARY_SCAN || chars.from(idx) > MAX_BOUNDARY_SCAN)
+    {
         return None;
     }
     raw_decode(text, idx, false).ok().map(|(_, end)| end)
@@ -223,13 +266,16 @@ pub fn wrap_naked_function_calls(text: &str) -> Option<String> {
     let mut parts = String::new();
     let mut pos = 0;
     let mut recovered = false;
+    let mut chars = SuffixChars::new(text);
     while pos <= text.len() {
         let Some(m) = re.find_at(text, pos) else {
             break;
         };
         let mut end;
         if m.as_str() == "<tool_call>" {
-            let Some((_, span_end)) = find_marker_span_end(text, m.end(), "</tool_call>") else {
+            let Some((_, span_end)) =
+                find_marker_span_end_with(text, m.end(), "</tool_call>", &mut chars)
+            else {
                 break;
             };
             end = span_end;
@@ -495,6 +541,17 @@ pub fn find_marker_span_end(
     payload_start: usize,
     end_marker: &str,
 ) -> Option<(usize, usize)> {
+    find_marker_span_end_with(text, payload_start, end_marker, &mut SuffixChars::new(text))
+}
+
+/// `find_marker_span_end` for callers that walk forward through the envelopes
+/// of `text` with one `chars` counter.
+pub fn find_marker_span_end_with(
+    text: &str,
+    payload_start: usize,
+    end_marker: &str,
+    chars: &mut SuffixChars,
+) -> Option<(usize, usize)> {
     if end_marker == XML_FUNCTION_CLOSE {
         let mut cursor = payload_start;
         while cursor < text.len() {
@@ -510,7 +567,7 @@ pub fn find_marker_span_end(
         return None;
     }
     let plain = find_from(text, end_marker, payload_start)?;
-    let boundary = json_value_end_bytes(text, payload_start)
+    let boundary = json_value_end_counted(text, payload_start, chars)
         .or_else(|| xml_function_payload_end(text, payload_start, end_marker));
     if let Some(boundary) = boundary.filter(|&b| b > plain)
         && let Some(later) = find_from(text, end_marker, boundary)
@@ -529,9 +586,11 @@ pub fn marker_spans(
 ) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut pos = 0;
+    let mut chars = SuffixChars::new(text);
     while let Some(start) = find_from(text, start_marker, pos) {
         let payload_start = start + start_marker.len();
-        let Some((payload_end, span_end)) = find_marker_span_end(text, payload_start, end_marker)
+        let Some((payload_end, span_end)) =
+            find_marker_span_end_with(text, payload_start, end_marker, &mut chars)
         else {
             break;
         };

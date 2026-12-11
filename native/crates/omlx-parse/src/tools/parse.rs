@@ -18,8 +18,8 @@ use super::dialects::{
 };
 use super::gemma4::{parse_gemma4_tool_call_fallback, parse_k2_tool_calls, remap_tool_call_names};
 use super::spans::{
-    AttrOpen, XML_FUNCTION_OPEN, attr_element_open_search, attr_function_open_at,
-    find_attr_function_span, find_marker_span_end, iter_xml_parameters, marker_payloads,
+    AttrOpen, SuffixChars, XML_FUNCTION_OPEN, attr_element_open_search, attr_function_open_at,
+    find_attr_function_span, find_marker_span_end_with, iter_xml_parameters, marker_payloads,
     naked_function_end, repair_parameter_open_tags, skip_ws, strip_marker_spans,
     wrap_naked_function_calls,
 };
@@ -622,10 +622,11 @@ pub fn parse_qwen_tool_calls(
     let mut prose = String::new();
     let mut errors = Vec::new();
     let mut pos = 0;
+    let mut chars = SuffixChars::new(text);
     while let Some((start, match_end, paired)) = qwen_search(text, pos) {
         prose.push_str(&text[pos..start]);
         let mut found = if paired {
-            find_marker_span_end(text, match_end, "</tool_call>")
+            find_marker_span_end_with(text, match_end, "</tool_call>", &mut chars)
         } else {
             None
         };

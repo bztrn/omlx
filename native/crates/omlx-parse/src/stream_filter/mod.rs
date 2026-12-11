@@ -10,8 +10,8 @@ use std::sync::Arc;
 use crate::py::text::{char_len, char_prefix};
 use crate::tools::gemma4::parse_k2_tool_calls;
 use crate::tools::spans::{
-    XML_FUNCTION_CLOSE, XML_FUNCTION_OPEN, XmlFunctionBoundary, find_marker_span_end,
-    naked_function_end, skip_ws,
+    SuffixChars, XML_FUNCTION_CLOSE, XML_FUNCTION_OPEN, XmlFunctionBoundary,
+    find_marker_span_end_with, naked_function_end, skip_ws,
 };
 use crate::tools::{ExternalParsers, TokenizerProfile, is_mimo_tool_template};
 
@@ -337,6 +337,7 @@ impl ToolCallStreamFilter {
         let mut marker = marker;
         let mut pos = start_marker.len().min(candidate.len());
         let mut env_start = 0;
+        let mut chars = SuffixChars::new(candidate);
         loop {
             if marker == SUPPRESS_PERMANENTLY {
                 self.suppressing = true;
@@ -345,7 +346,7 @@ impl ToolCallStreamFilter {
             let found = if marker == XML_FUNCTION_CLOSE {
                 naked_function_end(candidate, pos).map(|end| (end - marker.len(), end))
             } else {
-                find_marker_span_end(candidate, pos, &marker)
+                find_marker_span_end_with(candidate, pos, &marker, &mut chars)
             };
             let Some((_, span_end)) = found else {
                 if env_start < candidate.len() {
