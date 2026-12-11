@@ -1,5 +1,4 @@
 # Contracts and EWP Implementation Plan
-DRAFT - tasks being written
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -29,7 +28,7 @@ Repository and machine rules (from `.superpowers/tracks.md`), binding on every t
 - Port behaviour; write original code.
 - `cargo fmt` clean and `cargo clippy --all-targets -- -D warnings` clean for `omlx-ewp` and `omlx-conform`. No `unwrap()` or `expect()` outside tests and `main`. No `unsafe`.
 - New dependencies only from `[workspace.dependencies]`; nothing is added to the root manifest. Crate manifests change in exactly two places: `base64.workspace = true` (Task 4) and `axum.workspace = true` (Task 5) under `[dependencies]` of `omlx-conform`. `omlx-ewp/Cargo.toml` is already complete at the base commit.
-- `native/Cargo.lock`: the committed lock is stale; the first cargo command rewrites it. Never `git add native/Cargo.lock`; Task 10 reports its state.
+- `native/Cargo.lock`: cargo rewrites it as the manifests of this track change (Tasks 4 and 5 add dependencies to `omlx-conform`). Never `git add native/Cargo.lock`; Task 10 reports its state.
 - Commit trailer for every commit in this plan (the commit steps below already include it):
 
 ```
@@ -46,7 +45,7 @@ Owned paths (touch nothing else; `.superpowers/` is git-excluded scratch for thi
 - `tests/test_ewp_host.py`, `tests/conformance/test_recorder.py`, `tests/conformance/test_tiny_model.py`
 - Workspace for notes and the exit results: `.superpowers/sdd/contracts-ewp/`
 
-Existing state at the base commit `eb928ec`: `native/crates/omlx-ewp` has `Cargo.toml` (deps bytes, futures-util, http, http-body, http-body-util, hyper, hyper-util, serde, serde_json, thiserror, tokio, tokio-util, tracing, axum; dev-deps tempfile, jsonschema) and a `src/lib.rs` holding only the SPDX line and the crate doc comment. `native/crates/omlx-conform` has `Cargo.toml` (deps omlx-ewp, anyhow, bytes, clap, futures-util, http, http-body-util, hyper, hyper-util, indexmap, jsonschema, regex, serde, serde_json, similar, thiserror, tokio, tokio-util; dev-dep tempfile), a `src/lib.rs` with the SPDX line and doc comment, and `src/main.rs` with `fn main() {}`. `omlx/worker/__init__.py` and `tests/conformance/__init__.py` exist; `docs/ewp/` and `tests/conformance/goldens/http/` do not.
+Existing state at the base commit (`eb928ec`; the later commits on `claude/native-rewrite`, plans and track C, touch none of this track's paths): `native/crates/omlx-ewp` has `Cargo.toml` (deps bytes, futures-util, http, http-body, http-body-util, hyper, hyper-util, serde, serde_json, thiserror, tokio, tokio-util, tracing, axum; dev-deps tempfile, jsonschema) and a `src/lib.rs` holding only the SPDX line and the crate doc comment. `native/crates/omlx-conform` has `Cargo.toml` (deps omlx-ewp, anyhow, bytes, clap, futures-util, http, http-body-util, hyper, hyper-util, indexmap, jsonschema, regex, serde, serde_json, similar, thiserror, tokio, tokio-util; dev-dep tempfile), a `src/lib.rs` with the SPDX line and doc comment, and `src/main.rs` with `fn main() {}`. `omlx/worker/__init__.py` and `tests/conformance/__init__.py` exist; `docs/ewp/` and `tests/conformance/goldens/http/` do not.
 
 Execution: one chain, `contracts`, Tasks 1 to 9 in order in one worktree; Task 10 is the `exit` chain and runs after all tracks are merged. Python tasks 7 to 9 run tests that call `native/target/debug/omlx-conform`, which Task 5 builds; each of those tasks builds it again first because a fresh worktree has no `target/`.
 
@@ -7612,7 +7611,7 @@ Exit criteria (`.superpowers/tracks.md`, track B): E2 at library level (replayin
 - [ ] **Step 1: Rust crates are clean and their tests pass**
 
 Run: `cd native && cargo fmt -p omlx-ewp -p omlx-conform --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-ewp -p omlx-conform --all-targets -- -D warnings && CARGO_BUILD_JOBS=2 cargo test -p omlx-ewp -p omlx-conform 2>&1 | grep "test result"; CARGO_BUILD_JOBS=2 cargo build -p omlx-conform`
-Expected: no fmt output, clippy without warnings, and only `test result: ok.` lines: per test target `5, 6, 4, 4, 4, 2` (omlx-conform: masks, compare, golden, replay, ewp_suite, cli, in cargo's order) and `6, 8, 4, 3` (omlx-ewp: client, fake, schema, sse), plus the empty unit and doc test targets.
+Expected: no fmt output, clippy without warnings, and only `test result: ok.` lines: in cargo's order `0, 0, 2, 6, 4, 4, 5, 4, 0` for omlx-conform (lib, main, cli, compare, ewp_suite, golden, masks, replay, doc) and `0, 6, 8, 4, 3, 0` for omlx-ewp (lib, client, fake, schema, sse, doc).
 
 - [ ] **Step 2: E7 on the fake host, through the binary**
 
@@ -7665,3 +7664,17 @@ Expected: `snapshot-current`; `git status --short` lists at most ` M native/Carg
 - [ ] **Step 7: Write the results**
 
 Write `.superpowers/sdd/contracts-ewp/exit.md`: for Steps 1 to 6 the command, its exit code and the deciding lines; then `E2: pass` when Steps 4 and 5 matched, `E7: pass` when Steps 2 and 3 matched, otherwise `fail` with the step that failed; then the state of `native/Cargo.lock`. No commit.
+
+---
+
+## Self-review
+
+**Spec coverage.** B2 (committed OpenAPI snapshot): Task 7, checked by `test_openapi_snapshot_is_current` and Task 10 Step 6. B4 (EWP v1 routes, events, ordering, one terminal event, `: ka`, fields only added): Task 1 (spec and schema), Tasks 2 and 3 (client, helpers, fake host), Task 8 (Python host), Task 5 (suite). R2 suites as the source of E2 goldens: Task 9. R3 (tiny random llama plus synthetic tokenizer, nothing downloaded): Task 6, used by Task 8. R8 (snapshot rebuilt here): Task 7. R10 (served under `/_engine/v1`, `include_in_schema=False`, only `omlx-conform` speaks EWP): Task 8 `test_config_apply_is_reserved_and_routes_stay_out_of_openapi`; mounting in worker mode is track F. Section 11 HTTP conformance (bytes after masking for unary bodies; concatenated deltas, ordered structural events, finish reason and usage for streams): Task 4. E2: Task 9 Steps 2 and 4, Task 10 Steps 4 and 5. E7: Task 5 (suite on the fake host), Task 8 (suite on `ewp_host.py` with the tiny model, text equality with `/v1/chat/completions`), Task 10 Steps 2 and 3. Embeddings and rerank fall out of existing pool calls and are included; `config/apply` is reserved (501) because it would need new engine code.
+
+**Known limits, deliberate.** The fake host never idles long enough to send `: ka`; keep-alive comments are covered by the client test with hand-written frames (Task 2) and by `test_keepalive_comment_while_the_engine_is_silent` on the Python host (Task 8). The suite skips embeddings and rerank on the Python host because the tiny-model pool has no such models; the fake host runs both. HTTP goldens keep volatile values (ids, timestamps, two temporary paths in `test_api_auth.jsonl`) and rely on `masks.json`; they are not byte-reproducible, so the replay itself is their drift check.
+
+**Placeholder scan.** No step says "TBD", "add appropriate handling" or similar; every created file is given in full, the two `Cargo.toml` edits and the Task 9 import change are exact.
+
+**Type consistency.** Names used across tasks were checked against the code that ran: `EwpClient`, `EwpError::{Connect, Transport, Status, Decode, HostDied}`, `GenerationStream::next`, `FakeHost::{new, with_fault, router, wait_dropped}`, `Fault::NoTerminal`, `FAKE_LLM`/`FAKE_EMBED`/`FAKE_RERANK`, `Masks::{parse, select, header_rule}`, `compare::compare`, `replay::{Target, replay, Outcome}`, `ewp_suite::{run, summary, SuiteOptions, Verdict}`, `serve_on_uds`, `REPO_ROOT`, `GOLDEN_DIR`, `MASKS_FILE`, `create_ewp_router`, `build_tiny_model`, `MODEL_ID`. The plan was replayed task by task from a `git archive` of the `claude/native-rewrite` head: every command above produced the expected output quoted in its step.
+
+**Proportion.** The plan is long because the execution model hands each task to an implementer who sees only that task, and every file it creates is given in full; the prose per task is limited to interfaces, behaviour the tests pin, and commands.
