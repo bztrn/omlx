@@ -188,6 +188,7 @@ impl Engine {
 
     /// One decode step for every row. A row whose event carries a finish
     /// reason has left the batch; [`Engine::remove`] hands its sequence back.
+    /// A failed step leaves the batch and every row as they were.
     pub fn decode_step(&mut self) -> Result<Vec<TokenEvent<'_>>, Error> {
         let cap = self.batch_len();
         self.events.clear();

@@ -156,6 +156,7 @@ omlx_status omlx_prefill(omlx_seq* seq, const uint32_t* tokens, size_t n_tokens,
 /*
  * Moves the sequence into the decode batch. last_token is run through the
  * model and the first output token is sampled; omlx_decode_step returns it.
+ * A failed call leaves the batch and the sequence as they were.
  */
 omlx_status omlx_batch_insert(omlx_engine* engine, omlx_seq* seq, uint32_t last_token,
                               uint64_t* uid_out);
@@ -165,10 +166,15 @@ omlx_status omlx_batch_insert(omlx_engine* engine, omlx_seq* seq, uint32_t last_
  * A row whose event carries a finish reason has left the batch, with its
  * cache back in its sequence. cap smaller than the batch is OMLX_E_OVERFLOW
  * and leaves the batch untouched; *n_out is then the required capacity.
+ * Any other failure also leaves the batch and every sequence as they were,
+ * so the step can be retried.
  */
 omlx_status omlx_decode_step(omlx_engine* engine, omlx_token_event* out, size_t cap,
                              size_t* n_out);
-/* Takes the row out of the batch; its cache goes back to its sequence. */
+/*
+ * Takes the row out of the batch; its cache goes back to its sequence.
+ * A failed call leaves the batch and the sequence as they were.
+ */
 omlx_status omlx_batch_remove(omlx_engine* engine, uint64_t uid, omlx_seq** detached_out);
 
 /*

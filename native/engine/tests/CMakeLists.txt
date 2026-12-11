@@ -7,7 +7,7 @@ target_link_libraries(abi_c11 PRIVATE omlx_engine)
 target_compile_options(abi_c11 PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME abi_c11 COMMAND abi_c11)
 
-foreach(name test_json test_kv_cache test_llama test_engine_parity test_engine_contract)
+foreach(name test_json test_kv_cache test_llama test_batch test_engine_parity test_engine_contract)
   add_executable(${name} ${name}.cpp)
   target_link_libraries(${name} PRIVATE omlx_engine)
   target_include_directories(${name} PRIVATE ../src)
