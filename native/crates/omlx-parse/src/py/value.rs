@@ -118,7 +118,8 @@ enum Key {
     None,
     Num(String),
     Float(u64),
-    Nan(usize),
+    Unique(usize),
+    Ellipsis,
     Str(String),
     Tuple(Vec<Key>),
 }
@@ -151,10 +152,10 @@ impl PyDict {
             PyValue::None => Key::None,
             PyValue::Bool(b) => Key::Num(if *b { "1" } else { "0" }.to_string()),
             PyValue::Int(i) => Key::Num(i.as_str().to_string()),
-            PyValue::Float(x) if x.is_nan() => {
-                self.nans += 1;
-                Key::Nan(self.nans)
-            }
+            PyValue::Float(x) if x.is_nan() => self.unique(),
+            PyValue::Opaque(name) if name == "ellipsis" => Key::Ellipsis,
+            // Hashable values known only by type compare equal to nothing else.
+            PyValue::Opaque(name) if name == "bytes" || name == "complex" => self.unique(),
             PyValue::Float(x) => integral_key(*x).unwrap_or(Key::Float(x.to_bits())),
             PyValue::Str(s) => Key::Str(s.clone()),
             PyValue::Tuple(items) => {
@@ -171,6 +172,11 @@ impl PyDict {
                 ));
             }
         })
+    }
+
+    fn unique(&mut self) -> Key {
+        self.nans += 1;
+        Key::Unique(self.nans)
     }
 
     fn lookup_key(&self, key: &PyValue) -> Option<Key> {

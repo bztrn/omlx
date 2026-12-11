@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Python semantics the parsers depend on.
 
+pub mod expr;
+pub(crate) mod expr_lex;
 pub mod json;
 pub mod num;
 pub mod text;
