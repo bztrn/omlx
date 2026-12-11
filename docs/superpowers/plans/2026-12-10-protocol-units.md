@@ -261,7 +261,7 @@ Source of truth for what the crate ports. Line numbers are `omlx/api/*.py` at ba
 
 - Lone surrogate code points cannot exist in Rust `String`: a JSON `\ud800` escape without a pair decodes to U+FFFD. Goldens contain none (the extractor refuses them).
 - `ast` features outside the subset the parsers can observe (lambda, comprehensions, f-strings, walrus, starred targets) are treated as `SyntaxError` by `py::expr`; Python would parse them and the Hermes parser would then drop the call or keep it as unparsed text. Goldens contain none.
-- Python recursion limits are matched at the thresholds measured on Python 3.12.3 from a shallow stack (JSON 9997 levels, `ast.parse` 200 brackets, `ast.unparse` 329 nested binary operations); deeper stacks in the server may hit Python's limit earlier.
+- Python recursion limits are matched at the thresholds measured on Python 3.12.3 from a shallow stack (JSON 9997 levels, `ast.parse` 200 brackets, `ast.unparse` 330 nested binary operations); deeper stacks in the server may hit Python's limit earlier.
 ````
 
 - [ ] **Step 2: Create the shared extractor.** Create `tests/conformance/extract/tool_calls.py` with exactly this content:
@@ -1462,6 +1462,1798 @@ Expected: `All checks passed!` and `6 files already formatted` (ruff also prints
 git add native/crates/omlx-parse/INVENTORY.md tests/conformance/extract/tool_calls.py tests/conformance/extract/thinking.py tests/conformance/extract/stream_filter.py tests/conformance/test_extract_tool_calls.py tests/conformance/test_extract_thinking.py tests/conformance/test_extract_stream_filter.py tests/conformance/goldens/unit/tool_calls tests/conformance/goldens/unit/thinking tests/conformance/goldens/unit/stream_filter
 git commit -F - <<'MSG'
 test: add omlx-parse inventory and function-boundary goldens
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 2: Python core semantics and the golden harness
+
+**Model:** sonnet
+**Chain:** protocol-units
+**Depends on:** 1
+
+**Files:**
+- Modify: `native/crates/omlx-parse/src/lib.rs`
+- Create: `native/crates/omlx-parse/src/py/mod.rs`, `src/py/text.rs`, `src/py/value.rs`, `src/py/num.rs`, `src/py/json.rs`
+- Create: `native/crates/omlx-parse/tests/common/mod.rs`, `tests/py_core.rs`, `tests/golden_wire.rs`
+
+**Interfaces:**
+- Consumes: the goldens from Task 1 (read through `tests/common`).
+- Produces (all `pub`; later tasks use exactly these names):
+
+```rust
+// omlx_parse::py
+pub enum PyErrKind { ValueError, KeyError, TypeError, AttributeError, SyntaxError, RecursionError }
+impl PyErrKind { pub fn name(self) -> &'static str; pub fn from_name(name: &str) -> Option<Self>; }
+pub struct PyErr { pub kind: PyErrKind, pub message: String }   // thiserror, Display "<Kind>: <message>"
+impl PyErr { pub fn new(kind: PyErrKind, message: impl Into<String>) -> Self; }
+pub use value::{PyDict, PyInt, PyValue};
+
+// omlx_parse::py::text
+pub const RE_WORD: &str;  pub const RE_SPACE: &str;
+pub fn is_space(c: char) -> bool;            // str.isspace(), re \s
+pub fn is_word(c: char) -> bool;             // re \w
+pub fn py_strip(s: &str) -> &str;  pub fn py_lstrip(s: &str) -> &str;  pub fn py_rstrip(s: &str) -> &str;
+pub fn char_len(s: &str) -> usize;  pub fn char_to_byte(s: &str, chars: usize) -> usize;  pub fn char_prefix(s: &str, chars: usize) -> &str;
+
+// omlx_parse::py::value
+pub struct PyInt(/* canonical decimal */);
+impl PyInt { pub fn from_decimal(s: &str) -> Option<Self>; pub fn from_i64(v: i64) -> Self; pub fn as_str(&self) -> &str; pub fn to_i64(&self) -> Option<i64>; pub fn is_zero(&self) -> bool; }
+pub enum PyValue { None, Bool(bool), Int(PyInt), Float(f64), Str(String), List(Vec<PyValue>), Tuple(Vec<PyValue>), Dict(PyDict), Opaque(String) }
+impl PyValue { pub fn type_name(&self) -> &'static str; pub fn as_str(&self) -> Option<&str>; pub fn as_dict(&self) -> Option<&PyDict>; pub fn truthy(&self) -> bool; }
+pub struct PyDict;  // Python key identity: 1 == 1.0 == True
+impl PyDict { pub fn new() -> Self; pub fn insert(&mut self, key: PyValue, value: PyValue) -> Result<(), PyErr>; pub fn get(&self, key: &PyValue) -> Option<&PyValue>; pub fn get_str(&self, key: &str) -> Option<&PyValue>; pub fn iter(&self) -> impl Iterator<Item = (&PyValue, &PyValue)>; pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool; }
+
+// omlx_parse::py::num
+pub fn decimal_digit(c: char) -> Option<u8>;              // Unicode Nd value
+pub fn float_repr(x: f64) -> String;                      // repr(float), finite x
+pub fn parse_int(s: &str) -> Result<PyInt, PyErr>;        // int(str)
+pub fn parse_float(s: &str) -> Result<f64, PyErr>;        // float(str)
+
+// omlx_parse::py::json
+pub const MAX_DEPTH: usize = 9997;
+pub fn loads(s: &str, strict: bool) -> Result<PyValue, PyErr>;                 // json.loads(s, strict=strict)
+pub fn raw_decode(s: &str, start: usize) -> Result<(PyValue, usize), PyErr>;   // JSONDecoder().raw_decode, byte offsets
+pub fn dumps(v: &PyValue) -> Result<String, PyErr>;                            // json.dumps(v, ensure_ascii=False)
+
+// tests/common/mod.rs (test-only harness every later golden test uses)
+pub fn golden_path(rel: &str) -> PathBuf;
+pub fn read_jsonl(rel: &str) -> Vec<Value>;
+pub fn from_wire(w: &Value) -> PyValue;
+pub fn to_wire(v: &PyValue) -> Value;
+pub fn raises(rec: &Value) -> Option<PyErrKind>;
+pub fn arg<'a>(rec: &'a Value, name: &str) -> &'a Value;
+pub fn arg_str<'a>(rec: &'a Value, name: &str) -> &'a str;
+pub fn label(rec: &Value) -> String;
+pub fn check_records(rel: &str, expected_len: usize, run: impl Fn(&Value) -> Result<Value, PyErr>);
+```
+
+**Python semantics these modules reproduce (each verified on Python 3.12.3; the tests pin them):**
+- `is_space` is `char::is_whitespace` plus U+001C..U+001F; the `py_*strip` family strips `is_space`. `is_word` is `[\p{L}\p{N}_]`.
+- `PyDict`: `Bool`, `Int` and integral `Float` of equal value are one key (`{1: 'a', True: 'b', 1.0: 'c'}` is `{1: 'c'}`); the first key object and its position are kept, the last value wins; NaN keys never match; `List`, `Dict` and `Opaque` keys are `TypeError`.
+- `float_repr` is shortest round-trip digits, fixed notation when `-4 <= exp < 16`, else `d[.ddd]e+XX`. The second `format!` with explicit precision corrects Rust's `{:e}` on midpoint cases.
+- `parse_int` / `parse_float` strip `char::is_whitespace` only (`int("12\x1c")` raises), accept Unicode `Nd` digits and single underscores between digits, limit ints to 4300 digits.
+- `loads`: JSON whitespace is only space, tab, LF, CR; `NaN`/`Infinity`/`-Infinity` accepted; a BOM, trailing data and (when `strict`) raw control characters are `ValueError`; a lone surrogate escape decodes to U+FFFD (accepted divergence); nesting beyond `MAX_DEPTH` is `RecursionError`. Iterative, no recursion.
+- `dumps`: separators `", "` and `": "`, escapes `"` `\\` `\n` `\r` `\t` `\b` `\f` and other C0 controls as lowercase `\u00XX`, everything else raw.
+
+- [ ] **Step 1: Create the golden harness.** Create `native/crates/omlx-parse/tests/common/mod.rs` with exactly:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use omlx_parse::py::num::float_repr;
+use omlx_parse::py::{PyDict, PyErr, PyErrKind, PyInt, PyValue};
+use serde_json::{Map, Value, json};
+
+pub fn golden_path(rel: &str) -> PathBuf {
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../tests/conformance/goldens/unit/"
+    ))
+    .join(rel)
+}
+
+pub fn read_jsonl(rel: &str) -> Vec<Value> {
+    let path = golden_path(rel);
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    text.lines()
+        .map(|line| serde_json::from_str(line).expect("golden line is JSON"))
+        .collect()
+}
+
+pub fn from_wire(w: &Value) -> PyValue {
+    match w {
+        Value::Null => PyValue::None,
+        Value::Bool(b) => PyValue::Bool(*b),
+        Value::Number(n) => {
+            PyValue::Int(PyInt::from_i64(n.as_i64().expect("plain numbers are i64")))
+        }
+        Value::String(s) => PyValue::Str(s.clone()),
+        Value::Array(items) => PyValue::List(items.iter().map(from_wire).collect()),
+        Value::Object(map) => {
+            if map.len() == 1 {
+                let (tag, x) = map.iter().next().expect("one entry");
+                match tag.as_str() {
+                    "$int" => {
+                        let digits = x.as_str().expect("$int holds a string");
+                        return PyValue::Int(PyInt::from_decimal(digits).expect("$int is decimal"));
+                    }
+                    "$float" => {
+                        return PyValue::Float(match x.as_str().expect("$float holds a string") {
+                            "nan" => f64::NAN,
+                            "inf" => f64::INFINITY,
+                            "-inf" => f64::NEG_INFINITY,
+                            s => s.parse().expect("$float is a float repr"),
+                        });
+                    }
+                    "$tuple" => {
+                        let items = x.as_array().expect("$tuple holds a list");
+                        return PyValue::Tuple(items.iter().map(from_wire).collect());
+                    }
+                    "$dict" => {
+                        let mut dict = PyDict::new();
+                        for pair in x.as_array().expect("$dict holds pairs") {
+                            dict.insert(from_wire(&pair[0]), from_wire(&pair[1]))
+                                .expect("$dict keys are hashable");
+                        }
+                        return PyValue::Dict(dict);
+                    }
+                    "$opaque" => {
+                        return PyValue::Opaque(
+                            x.as_str().expect("$opaque holds a name").to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let mut dict = PyDict::new();
+            for (k, x) in map {
+                dict.insert(PyValue::Str(k.clone()), from_wire(x))
+                    .expect("str keys are hashable");
+            }
+            PyValue::Dict(dict)
+        }
+    }
+}
+
+pub fn to_wire(v: &PyValue) -> Value {
+    match v {
+        PyValue::None => Value::Null,
+        PyValue::Bool(b) => Value::Bool(*b),
+        PyValue::Int(i) => match i.to_i64() {
+            Some(n) => json!(n),
+            None => json!({"$int": i.as_str()}),
+        },
+        PyValue::Float(x) => {
+            let repr = if x.is_nan() {
+                "nan".to_string()
+            } else if x.is_infinite() {
+                if *x > 0.0 { "inf" } else { "-inf" }.to_string()
+            } else {
+                float_repr(*x)
+            };
+            json!({"$float": repr})
+        }
+        PyValue::Str(s) => Value::String(s.clone()),
+        PyValue::List(items) => Value::Array(items.iter().map(to_wire).collect()),
+        PyValue::Tuple(items) => json!({"$tuple": items.iter().map(to_wire).collect::<Vec<_>>()}),
+        PyValue::Dict(dict) => {
+            let plain = dict
+                .iter()
+                .all(|(k, _)| matches!(k, PyValue::Str(s) if !s.starts_with('$')));
+            if plain {
+                let mut map = Map::new();
+                for (k, x) in dict.iter() {
+                    if let PyValue::Str(s) = k {
+                        map.insert(s.clone(), to_wire(x));
+                    }
+                }
+                Value::Object(map)
+            } else {
+                let pairs: Vec<Value> = dict
+                    .iter()
+                    .map(|(k, x)| json!([to_wire(k), to_wire(x)]))
+                    .collect();
+                json!({"$dict": pairs})
+            }
+        }
+        PyValue::Opaque(name) => json!({"$opaque": name}),
+    }
+}
+
+pub fn err_name(e: &PyErr) -> &'static str {
+    e.kind.name()
+}
+
+pub fn raises(rec: &Value) -> Option<PyErrKind> {
+    rec.get("raises")
+        .and_then(Value::as_str)
+        .map(|n| PyErrKind::from_name(n).unwrap_or_else(|| panic!("unknown error class {n}")))
+}
+
+pub fn arg<'a>(rec: &'a Value, name: &str) -> &'a Value {
+    rec["args"].get(name).unwrap_or(&Value::Null)
+}
+
+pub fn arg_str<'a>(rec: &'a Value, name: &str) -> &'a str {
+    arg(rec, name)
+        .as_str()
+        .unwrap_or_else(|| panic!("args.{name} is a string"))
+}
+
+pub fn label(rec: &Value) -> String {
+    let s = rec["args"].to_string();
+    s.chars().take(200).collect()
+}
+
+/// Runs every record of a golden file and fails with the first mismatches.
+pub fn check_records(rel: &str, expected_len: usize, run: impl Fn(&Value) -> Result<Value, PyErr>) {
+    let records = read_jsonl(rel);
+    assert_eq!(records.len(), expected_len, "{rel} record count");
+    let mut failures = Vec::new();
+    for (i, rec) in records.iter().enumerate() {
+        let got = run(rec);
+        let ok = match (raises(rec), &got) {
+            (Some(kind), Err(e)) => e.kind == kind,
+            (None, Ok(v)) => *v == rec["out"],
+            _ => false,
+        };
+        if !ok {
+            let expected = rec.get("raises").unwrap_or(&rec["out"]);
+            failures.push(format!(
+                "{rel}#{i} args={} expected={expected} got={got:?}",
+                label(rec)
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} records differ:\n{}",
+        failures.len(),
+        records.len(),
+        failures
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+```
+
+- [ ] **Step 2: Write the failing tests.** Create `native/crates/omlx-parse/tests/py_core.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::to_wire;
+use omlx_parse::py::json::{MAX_DEPTH, dumps, loads, raw_decode};
+use omlx_parse::py::num::{float_repr, parse_float, parse_int};
+use omlx_parse::py::text::{char_len, char_prefix, char_to_byte, is_space, is_word, py_strip};
+use omlx_parse::py::{PyDict, PyErrKind, PyInt, PyValue};
+use serde_json::json;
+
+fn s(v: &str) -> PyValue {
+    PyValue::Str(v.to_string())
+}
+
+fn int(v: i64) -> PyValue {
+    PyValue::Int(PyInt::from_i64(v))
+}
+
+#[test]
+fn is_space_matches_python() {
+    for cp in 0..=0x10FFFFu32 {
+        if let Some(c) = char::from_u32(cp) {
+            let expected = c.is_whitespace() || (0x1c..=0x1f).contains(&cp);
+            assert_eq!(is_space(c), expected, "U+{cp:04X}");
+        }
+    }
+    assert!(is_space('\u{3000}'));
+    assert!(is_space('\u{1c}'));
+    assert!(!is_space('\u{200b}'));
+    assert_eq!(py_strip("\u{1c} a b\u{3000}\u{1f}"), "a b");
+}
+
+#[test]
+fn word_class_and_char_helpers() {
+    assert!(is_word('_') && is_word('a') && is_word('数') && is_word('٣') && is_word('²'));
+    assert!(!is_word('-') && !is_word(' ') && !is_word('｜'));
+    assert_eq!(char_len("a数b"), 3);
+    assert_eq!(char_to_byte("a数b", 2), 4);
+    assert_eq!(char_to_byte("a数b", 9), 5);
+    assert_eq!(char_prefix("<｜DSML｜", 2), "<｜");
+}
+
+#[test]
+fn float_repr_matches_python() {
+    let cases: [(f64, &str); 16] = [
+        (0.1, "0.1"),
+        (1e16, "1e+16"),
+        (1e-5, "1e-05"),
+        (0.0001, "0.0001"),
+        (123456789012345680.0, "1.2345678901234568e+17"),
+        (1.0, "1.0"),
+        (-0.0, "-0.0"),
+        (2.5, "2.5"),
+        (1e15, "1000000000000000.0"),
+        (5e-324, "5e-324"),
+        (1.7976931348623157e308, "1.7976931348623157e+308"),
+        (0.1 + 0.2, "0.30000000000000004"),
+        (1.0 / 3.0, "0.3333333333333333"),
+        (100.0, "100.0"),
+        (1e22, "1e+22"),
+        (9007199254740993.0, "9007199254740992.0"),
+    ];
+    for (x, want) in cases {
+        assert_eq!(float_repr(x), want);
+    }
+}
+
+#[test]
+fn dict_merges_equal_keys_like_python() {
+    let mut d = PyDict::new();
+    d.insert(int(1), s("a")).unwrap();
+    d.insert(PyValue::Bool(true), s("b")).unwrap();
+    d.insert(PyValue::Float(1.0), s("c")).unwrap();
+    d.insert(s("k"), s("v")).unwrap();
+    let pairs: Vec<_> = d.iter().map(|(k, v)| (to_wire(k), to_wire(v))).collect();
+    assert_eq!(
+        pairs,
+        vec![(json!(1), json!("c")), (json!("k"), json!("v"))]
+    );
+    let err = d.insert(PyValue::List(vec![]), s("x")).unwrap_err();
+    assert_eq!(err.kind, PyErrKind::TypeError);
+}
+
+#[test]
+fn parse_int_matches_python() {
+    let ok = [
+        (" 12 ", "12"),
+        ("1_000", "1000"),
+        ("٣", "3"),
+        ("+7", "7"),
+        ("-0", "0"),
+        ("00012", "12"),
+        ("\u{3000}12\u{3000}", "12"),
+        ("12\u{85}", "12"),
+        ("\t12\n", "12"),
+        ("99999999999999999999999", "99999999999999999999999"),
+    ];
+    for (text, want) in ok {
+        assert_eq!(parse_int(text).unwrap().as_str(), want, "{text:?}");
+    }
+    for text in [
+        "1.0", "0x10", "1__0", "_1", "12\u{1c}", "\u{1c}12", "", "abc",
+    ] {
+        assert_eq!(
+            parse_int(text).unwrap_err().kind,
+            PyErrKind::ValueError,
+            "{text:?}"
+        );
+    }
+    assert!(parse_int(&"9".repeat(4300)).is_ok());
+    assert!(parse_int(&"9".repeat(4301)).is_err());
+}
+
+#[test]
+fn parse_float_matches_python() {
+    let ok = [
+        ("٣.٥", 3.5),
+        (".5", 0.5),
+        ("5.", 5.0),
+        ("1e3", 1000.0),
+        ("1_0.5", 10.5),
+        (" 2.5\n", 2.5),
+        ("\u{3000}12\u{3000}", 12.0),
+    ];
+    for (text, want) in ok {
+        assert_eq!(parse_float(text).unwrap(), want, "{text:?}");
+    }
+    assert_eq!(parse_float("inf").unwrap(), f64::INFINITY);
+    assert_eq!(parse_float("-INF").unwrap(), f64::NEG_INFINITY);
+    assert_eq!(parse_float("infinity").unwrap(), f64::INFINITY);
+    assert!(parse_float("nAn").unwrap().is_nan());
+    for text in ["abc", "1e", "0x1p3", "12\u{1c}", ""] {
+        assert_eq!(
+            parse_float(text).unwrap_err().kind,
+            PyErrKind::ValueError,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn json_dumps_matches_python() {
+    let v = loads(r#"{"a": [1, 2.5, null, true], "f": -0.0, "g": 1000000000000000000000000000000, "h": 1e16}"#, true).unwrap();
+    assert_eq!(
+        dumps(&v).unwrap(),
+        r#"{"a": [1, 2.5, null, true], "f": -0.0, "g": 1000000000000000000000000000000, "h": 1e+16}"#
+    );
+    let text = s("x\"\\\n\r\t\u{8}\u{c}\u{1}\u{7f}\u{2028}é");
+    assert_eq!(
+        dumps(&text).unwrap(),
+        "\"x\\\"\\\\\\n\\r\\t\\b\\f\\u0001\u{7f}\u{2028}é\""
+    );
+    let specials = PyValue::List(vec![
+        PyValue::Float(f64::NAN),
+        PyValue::Float(f64::INFINITY),
+        PyValue::Float(f64::NEG_INFINITY),
+    ]);
+    assert_eq!(dumps(&specials).unwrap(), "[NaN, Infinity, -Infinity]");
+    let mut keys = PyDict::new();
+    keys.insert(PyValue::Float(2.5), int(1)).unwrap();
+    keys.insert(PyValue::None, int(2)).unwrap();
+    keys.insert(PyValue::Bool(false), int(3)).unwrap();
+    assert_eq!(
+        dumps(&PyValue::Dict(keys)).unwrap(),
+        r#"{"2.5": 1, "null": 2, "false": 3}"#
+    );
+    let mut bad = PyDict::new();
+    bad.insert(PyValue::Tuple(vec![int(1)]), int(1)).unwrap();
+    let err = dumps(&PyValue::Dict(bad)).unwrap_err();
+    assert_eq!(err.kind, PyErrKind::TypeError);
+    assert!(
+        err.message
+            .starts_with("keys must be str, int, float, bool or None")
+    );
+    assert_eq!(
+        dumps(&PyValue::Tuple(vec![int(1), s("a")])).unwrap(),
+        r#"[1, "a"]"#
+    );
+}
+
+#[test]
+fn json_loads_matches_python() {
+    assert_eq!(
+        to_wire(&loads(r#"{"a": 1, "a": 2, "b": 3}"#, true).unwrap()),
+        json!({"a": 2, "b": 3})
+    );
+    assert_eq!(to_wire(&loads("-0", true).unwrap()), json!(0));
+    assert_eq!(
+        to_wire(&loads("1E5", true).unwrap()),
+        json!({"$float": "100000.0"})
+    );
+    assert_eq!(
+        to_wire(&loads("1e400", true).unwrap()),
+        json!({"$float": "inf"})
+    );
+    assert_eq!(
+        to_wire(&loads("[NaN, -Infinity]", true).unwrap()),
+        json!([{"$float": "nan"}, {"$float": "-inf"}])
+    );
+    assert_eq!(to_wire(&loads(r#""😀""#, true).unwrap()), json!("😀"));
+    assert_eq!(to_wire(&loads(" \n[1]\t", true).unwrap()), json!([1]));
+    for bad in [
+        "01",
+        "1.",
+        "[1,]",
+        "\"abc",
+        "\u{feff}[]",
+        "[] x",
+        "  ",
+        "\"a\u{1}\"",
+        "",
+    ] {
+        assert_eq!(
+            loads(bad, true).unwrap_err().kind,
+            PyErrKind::ValueError,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        to_wire(&loads("\"a\u{1}\"", false).unwrap()),
+        json!("a\u{1}")
+    );
+    assert!(loads(&"9".repeat(4300), true).is_ok());
+    assert_eq!(
+        loads(&"9".repeat(4301), true).unwrap_err().kind,
+        PyErrKind::ValueError
+    );
+    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert!(loads(&deep(MAX_DEPTH), true).is_ok());
+    assert_eq!(
+        loads(&deep(MAX_DEPTH + 1), true).unwrap_err().kind,
+        PyErrKind::RecursionError
+    );
+}
+
+#[test]
+fn json_raw_decode_matches_python() {
+    let (v, end) = raw_decode(r#"{"a": 1} tail"#, 0).unwrap();
+    assert_eq!((to_wire(&v), end), (json!({"a": 1}), 8));
+    let (v, end) = raw_decode("x [1, 2]", 2).unwrap();
+    assert_eq!((to_wire(&v), end), (json!([1, 2]), 8));
+    assert_eq!(
+        raw_decode(" [1]", 0).unwrap_err().kind,
+        PyErrKind::ValueError
+    );
+}
+```
+
+Create `native/crates/omlx-parse/tests/golden_wire.rs` (every recorded Python input and transcript value survives the codec unchanged; 1,548 values are checked):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::{from_wire, read_jsonl, to_wire};
+use serde_json::Value;
+
+const FILES: [&str; 21] = [
+    "_coerce_param_value",
+    "_gemma4_args_to_json_robust",
+    "_json_value_end",
+    "_marker_payloads",
+    "_parse_attribute_function_tool_calls",
+    "_parse_bracket_tool_calls",
+    "_parse_gemma4_tool_call_fallback",
+    "_parse_hermes_tool_calls",
+    "_parse_namespaced_tool_calls",
+    "_parse_xml_tool_calls",
+    "_remap_tool_call_names",
+    "_repair_json_value",
+    "_serialize_tool_call_arguments",
+    "_strip_marker_spans",
+    "_wrap_naked_function_calls",
+    "extract_tool_calls_with_thinking",
+    "parse_qwen_tool_calls",
+    "parse_tool_calls",
+    "parse_tool_calls_with_thinking_fallback",
+    "repair_parameter_open_tags",
+    "sanitize_tool_call_markup",
+];
+
+fn round_trips(v: &Value) -> bool {
+    to_wire(&from_wire(v)) == *v
+}
+
+#[test]
+fn every_recorded_value_round_trips() {
+    let mut checked = 0;
+    for name in FILES {
+        for rec in read_jsonl(&format!("tool_calls/{name}.jsonl")) {
+            for (key, arg) in rec["args"].as_object().expect("args object") {
+                if key != "tool_calls" && key != "tokenizer" {
+                    assert!(round_trips(arg), "{name}.{key}: {arg}");
+                    checked += 1;
+                }
+            }
+            for entry in rec["native"]
+                .as_array()
+                .into_iter()
+                .chain(rec["k2"].as_array())
+                .flatten()
+            {
+                if let Some(result) = entry.get("result") {
+                    assert!(round_trips(result), "{name} transcript: {result}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 1548);
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test py_core --test golden_wire`
+Expected: compile errors, `unresolved import omlx_parse::py` (or `could not find py in omlx_parse`).
+
+- [ ] **Step 3: Implement.** Replace `native/crates/omlx-parse/src/lib.rs` with:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Thinking and tool-call parsers and the stream filter.
+
+pub mod py;
+```
+
+Create `native/crates/omlx-parse/src/py/mod.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Python semantics the parsers depend on.
+
+pub mod json;
+pub mod num;
+pub mod text;
+pub mod value;
+
+pub use value::{PyDict, PyInt, PyValue};
+
+/// The Python exception classes the parse chain distinguishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PyErrKind {
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    SyntaxError,
+    RecursionError,
+}
+
+impl PyErrKind {
+    const ALL: [PyErrKind; 6] = [
+        PyErrKind::ValueError,
+        PyErrKind::KeyError,
+        PyErrKind::TypeError,
+        PyErrKind::AttributeError,
+        PyErrKind::SyntaxError,
+        PyErrKind::RecursionError,
+    ];
+
+    /// The Python class name.
+    pub fn name(self) -> &'static str {
+        match self {
+            PyErrKind::ValueError => "ValueError",
+            PyErrKind::KeyError => "KeyError",
+            PyErrKind::TypeError => "TypeError",
+            PyErrKind::AttributeError => "AttributeError",
+            PyErrKind::SyntaxError => "SyntaxError",
+            PyErrKind::RecursionError => "RecursionError",
+        }
+    }
+
+    /// The kind for a Python class name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// A Python exception: its class and message.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}: {message}", kind.name())]
+pub struct PyErr {
+    pub kind: PyErrKind,
+    pub message: String,
+}
+
+impl PyErr {
+    /// An exception of `kind` with `message`.
+    pub fn new(kind: PyErrKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+```
+
+Create `native/crates/omlx-parse/src/py/text.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Python `str` character classes and code-point indexing.
+
+/// Python `re` `\w` spelled for the Rust `regex` crate.
+pub const RE_WORD: &str = r"[\p{L}\p{N}_]";
+/// Python `re` `\s` spelled for the Rust `regex` crate.
+pub const RE_SPACE: &str = r"[\s\x1c-\x1f]";
+
+/// `str.isspace()` for one character; also Python `re` `\s`.
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Python `re` `\w` for one character.
+pub fn is_word(c: char) -> bool {
+    c == '_' || is_letter_or_number(c)
+}
+
+fn is_letter_or_number(c: char) -> bool {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^[\p{L}\p{N}]$").ok())
+        .as_ref()
+        .is_some_and(|re| {
+            let mut buf = [0u8; 4];
+            re.is_match(c.encode_utf8(&mut buf))
+        })
+}
+
+/// `str.strip()`.
+pub fn py_strip(s: &str) -> &str {
+    s.trim_matches(is_space)
+}
+
+/// `str.lstrip()`.
+pub fn py_lstrip(s: &str) -> &str {
+    s.trim_start_matches(is_space)
+}
+
+/// `str.rstrip()`.
+pub fn py_rstrip(s: &str) -> &str {
+    s.trim_end_matches(is_space)
+}
+
+/// `len(s)`: the number of code points.
+pub fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Byte offset of code point index `chars`, or `s.len()` past the end.
+pub fn char_to_byte(s: &str, chars: usize) -> usize {
+    s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
+}
+
+/// `s[:chars]`.
+pub fn char_prefix(s: &str, chars: usize) -> &str {
+    &s[..char_to_byte(s, chars)]
+}
+```
+
+Create `native/crates/omlx-parse/src/py/value.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Python values as the parsers see them.
+
+use indexmap::IndexMap;
+
+use super::{PyErr, PyErrKind};
+
+/// A Python `int` of any size, kept as its canonical decimal text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PyInt(String);
+
+impl PyInt {
+    /// Parses ASCII digits with an optional leading `-` and normalises them.
+    pub fn from_decimal(s: &str) -> Option<Self> {
+        let (neg, digits) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(Self("0".to_string()));
+        }
+        Some(Self(if neg {
+            format!("-{trimmed}")
+        } else {
+            trimmed.to_string()
+        }))
+    }
+
+    /// The value of an `i64`.
+    pub fn from_i64(v: i64) -> Self {
+        Self(v.to_string())
+    }
+
+    /// Canonical decimal text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The value when it fits in an `i64`.
+    pub fn to_i64(&self) -> Option<i64> {
+        self.0.parse().ok()
+    }
+
+    /// Whether the value is zero.
+    pub fn is_zero(&self) -> bool {
+        self.0 == "0"
+    }
+}
+
+/// A Python value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PyValue {
+    None,
+    Bool(bool),
+    Int(PyInt),
+    Float(f64),
+    Str(String),
+    List(Vec<PyValue>),
+    Tuple(Vec<PyValue>),
+    Dict(PyDict),
+    /// A value of another type, known only by its type name.
+    Opaque(String),
+}
+
+impl PyValue {
+    /// `type(value).__name__`; opaque values report `object`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            PyValue::None => "NoneType",
+            PyValue::Bool(_) => "bool",
+            PyValue::Int(_) => "int",
+            PyValue::Float(_) => "float",
+            PyValue::Str(_) => "str",
+            PyValue::List(_) => "list",
+            PyValue::Tuple(_) => "tuple",
+            PyValue::Dict(_) => "dict",
+            PyValue::Opaque(_) => "object",
+        }
+    }
+
+    /// The text of a `str`.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            PyValue::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The mapping of a `dict`.
+    pub fn as_dict(&self) -> Option<&PyDict> {
+        match self {
+            PyValue::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// `bool(value)`.
+    pub fn truthy(&self) -> bool {
+        match self {
+            PyValue::None => false,
+            PyValue::Bool(b) => *b,
+            PyValue::Int(i) => !i.is_zero(),
+            PyValue::Float(x) => *x != 0.0,
+            PyValue::Str(s) => !s.is_empty(),
+            PyValue::List(v) | PyValue::Tuple(v) => !v.is_empty(),
+            PyValue::Dict(d) => !d.is_empty(),
+            PyValue::Opaque(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    None,
+    Num(String),
+    Float(u64),
+    Nan(usize),
+    Str(String),
+    Tuple(Vec<Key>),
+}
+
+/// A Python `dict`: insertion order, Python key equality (`1 == 1.0 == True`).
+#[derive(Clone, Debug, Default)]
+pub struct PyDict {
+    map: IndexMap<Key, (PyValue, PyValue)>,
+    nans: usize,
+}
+
+impl PartialEq for PyDict {
+    fn eq(&self, other: &Self) -> bool {
+        self.map.len() == other.map.len()
+            && self
+                .map
+                .iter()
+                .all(|(k, (_, v))| other.map.get(k).is_some_and(|(_, w)| v == w))
+    }
+}
+
+impl PyDict {
+    /// An empty dict.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn key(&mut self, key: &PyValue) -> Result<Key, PyErr> {
+        Ok(match key {
+            PyValue::None => Key::None,
+            PyValue::Bool(b) => Key::Num(if *b { "1" } else { "0" }.to_string()),
+            PyValue::Int(i) => Key::Num(i.as_str().to_string()),
+            PyValue::Float(x) if x.is_nan() => {
+                self.nans += 1;
+                Key::Nan(self.nans)
+            }
+            PyValue::Float(x) => integral_key(*x).unwrap_or(Key::Float(x.to_bits())),
+            PyValue::Str(s) => Key::Str(s.clone()),
+            PyValue::Tuple(items) => {
+                let mut keys = Vec::with_capacity(items.len());
+                for item in items {
+                    keys.push(self.key(item)?);
+                }
+                Key::Tuple(keys)
+            }
+            other => {
+                return Err(PyErr::new(
+                    PyErrKind::TypeError,
+                    format!("unhashable type: '{}'", other.type_name()),
+                ));
+            }
+        })
+    }
+
+    fn lookup_key(&self, key: &PyValue) -> Option<Key> {
+        let mut probe = PyDict {
+            map: IndexMap::new(),
+            nans: usize::MAX / 2,
+        };
+        probe.key(key).ok()
+    }
+
+    /// `d[key] = value`; the first key object and its position are kept.
+    pub fn insert(&mut self, key: PyValue, value: PyValue) -> Result<(), PyErr> {
+        let k = self.key(&key)?;
+        match self.map.get_mut(&k) {
+            Some(slot) => slot.1 = value,
+            None => {
+                self.map.insert(k, (key, value));
+            }
+        }
+        Ok(())
+    }
+
+    /// `d.get(key)`.
+    pub fn get(&self, key: &PyValue) -> Option<&PyValue> {
+        let k = self.lookup_key(key)?;
+        self.map.get(&k).map(|(_, v)| v)
+    }
+
+    /// `d.get("key")`.
+    pub fn get_str(&self, key: &str) -> Option<&PyValue> {
+        self.map.get(&Key::Str(key.to_string())).map(|(_, v)| v)
+    }
+
+    /// Items in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = (&PyValue, &PyValue)> {
+        self.map.values().map(|(k, v)| (k, v))
+    }
+
+    /// `len(d)`.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// `not d`.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+fn integral_key(x: f64) -> Option<Key> {
+    // Integral floats below 2**127 compare equal to the int of the same value.
+    if !x.is_finite() || x.fract() != 0.0 || x.abs() >= 1.7e38 {
+        return None;
+    }
+    Some(Key::Num((x as i128).to_string()))
+}
+```
+
+Create `native/crates/omlx-parse/src/py/num.rs` (the `ND_ZEROS` table is the 68 digit-zero code points of Unicode 15.0 `Nd`, generated with `unicodedata` on Python 3.12.3):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Python `int()`, `float()` and `repr(float)`.
+
+use super::value::PyInt;
+use super::{PyErr, PyErrKind};
+
+const MAX_INT_DIGITS: usize = 4300;
+
+// First code point (digit zero) of every run of ten Unicode `Nd` digits (Unicode 15.0).
+const ND_ZEROS: [u32; 68] = [
+    0x30, 0x660, 0x6F0, 0x7C0, 0x966, 0x9E6, 0xA66, 0xAE6, 0xB66, 0xBE6, 0xC66, 0xCE6, 0xD66,
+    0xDE6, 0xE50, 0xED0, 0xF20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90,
+    0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
+    0x104A0, 0x10D30, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650,
+    0x116C0, 0x11730, 0x118E0, 0x11950, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16A60, 0x16AC0,
+    0x16B50, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E950,
+    0x1FBF0,
+];
+
+/// The value of a Unicode decimal digit (`Nd`), as `int()` reads it.
+pub fn decimal_digit(c: char) -> Option<u8> {
+    let cp = u32::from(c);
+    let idx = ND_ZEROS.partition_point(|&z| z <= cp).checked_sub(1)?;
+    let offset = cp - ND_ZEROS[idx];
+    (offset < 10).then_some(offset as u8)
+}
+
+/// `repr(x)` for a finite float.
+pub fn float_repr(x: f64) -> String {
+    let sci = format!("{x:e}");
+    let (mantissa, _) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let ndigits = mantissa.chars().filter(char::is_ascii_digit).count();
+    let sci = format!("{:.*e}", ndigits.saturating_sub(1), x);
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let neg = mantissa.starts_with('-');
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let sign = if neg { "-" } else { "" };
+    if (-4..16).contains(&exp) {
+        let point = exp + 1;
+        let body = if point <= 0 {
+            format!("0.{}{}", "0".repeat((-point) as usize), digits)
+        } else if point as usize >= digits.len() {
+            format!("{}{}.0", digits, "0".repeat(point as usize - digits.len()))
+        } else {
+            let (a, b) = digits.split_at(point as usize);
+            format!("{a}.{b}")
+        };
+        format!("{sign}{body}")
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let frac = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{first}{frac}e{esign}{:02}", exp.abs())
+    }
+}
+
+fn value_error(what: &str, s: &str) -> PyErr {
+    PyErr::new(
+        PyErrKind::ValueError,
+        format!("invalid literal for {what}: {s:?}"),
+    )
+}
+
+// Maps Nd digits to ASCII and removes single underscores between digits.
+fn ascii_digits(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_digit = false;
+    let mut pending_underscore = false;
+    for c in s.chars() {
+        if c == '_' {
+            if !prev_digit || pending_underscore {
+                return None;
+            }
+            pending_underscore = true;
+            continue;
+        }
+        let digit = decimal_digit(c);
+        if pending_underscore && digit.is_none() {
+            return None;
+        }
+        pending_underscore = false;
+        match digit {
+            Some(d) => {
+                out.push(char::from(b'0' + d));
+                prev_digit = true;
+            }
+            None => {
+                out.push(c);
+                prev_digit = false;
+            }
+        }
+    }
+    (!pending_underscore).then_some(out)
+}
+
+/// `int(s)` for a `str` argument.
+pub fn parse_int(s: &str) -> Result<PyInt, PyErr> {
+    let err = || value_error("int() with base 10", s);
+    let body = s.trim_matches(char::is_whitespace);
+    let (neg, rest) = match body.chars().next() {
+        Some('-') => (true, &body[1..]),
+        Some('+') => (false, &body[1..]),
+        _ => (false, body),
+    };
+    let ascii = ascii_digits(rest).ok_or_else(err)?;
+    if ascii.is_empty() || !ascii.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err());
+    }
+    if ascii.len() > MAX_INT_DIGITS {
+        return Err(PyErr::new(
+            PyErrKind::ValueError,
+            "Exceeds the limit (4300 digits) for integer string conversion",
+        ));
+    }
+    let text = if neg { format!("-{ascii}") } else { ascii };
+    PyInt::from_decimal(&text).ok_or_else(err)
+}
+
+/// `float(s)` for a `str` argument.
+pub fn parse_float(s: &str) -> Result<f64, PyErr> {
+    let err = || value_error("float()", s);
+    let body = s.trim_matches(char::is_whitespace);
+    let (neg, rest) = match body.chars().next() {
+        Some('-') => (true, &body[1..]),
+        Some('+') => (false, &body[1..]),
+        _ => (false, body),
+    };
+    let lower = rest.to_ascii_lowercase();
+    let special = match lower.as_str() {
+        "inf" | "infinity" => Some(f64::INFINITY),
+        "nan" => Some(f64::NAN),
+        _ => None,
+    };
+    if let Some(v) = special {
+        return Ok(if neg { -v } else { v });
+    }
+    let ascii = ascii_digits(rest).ok_or_else(err)?;
+    if !is_decimal_literal(&ascii) {
+        return Err(err());
+    }
+    let v: f64 = ascii.parse().map_err(|_| err())?;
+    Ok(if neg { -v } else { v })
+}
+
+fn is_decimal_literal(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut mantissa_digits = i - int_start;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        mantissa_digits += i - frac_start;
+    }
+    if mantissa_digits == 0 {
+        return false;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+```
+
+Create `native/crates/omlx-parse/src/py/json.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Python `json` module semantics: `loads`, `JSONDecoder.raw_decode` and `dumps`.
+
+use super::num::{float_repr, parse_float, parse_int};
+use super::{PyDict, PyErr, PyErrKind, PyValue};
+
+/// Deepest array or object nesting Python 3.12 decodes from a shallow stack.
+pub const MAX_DEPTH: usize = 9997;
+
+fn decode_error(msg: &str, pos: usize) -> PyErr {
+    PyErr::new(PyErrKind::ValueError, format!("{msg}: char {pos}"))
+}
+
+fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn skip_ws(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && is_ws(s[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// `json.loads(s, strict=strict)`.
+pub fn loads(s: &str, strict: bool) -> Result<PyValue, PyErr> {
+    if s.starts_with('\u{feff}') {
+        return Err(decode_error(
+            "Unexpected UTF-8 BOM (decode using utf-8-sig)",
+            0,
+        ));
+    }
+    let start = skip_ws(s.as_bytes(), 0);
+    let (value, end) = decode_at(s, start, strict)?;
+    let end = skip_ws(s.as_bytes(), end);
+    if end != s.len() {
+        return Err(decode_error("Extra data", end));
+    }
+    Ok(value)
+}
+
+/// `json.JSONDecoder().raw_decode(s, start)` with byte offsets.
+pub fn raw_decode(s: &str, start: usize) -> Result<(PyValue, usize), PyErr> {
+    decode_at(s, start, true)
+}
+
+enum Frame {
+    List(Vec<PyValue>),
+    Dict(PyDict, PyValue),
+}
+
+fn decode_at(s: &str, start: usize, strict: bool) -> Result<(PyValue, usize), PyErr> {
+    let b = s.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = start;
+    loop {
+        // Parse one value at i, or open a container.
+        let mut value = match b.get(i) {
+            Some(b'[') => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(PyErr::new(
+                        PyErrKind::RecursionError,
+                        "maximum recursion depth exceeded while decoding a JSON array from a unicode string",
+                    ));
+                }
+                i = skip_ws(b, i + 1);
+                if b.get(i) == Some(&b']') {
+                    i += 1;
+                    Some(PyValue::List(Vec::new()))
+                } else {
+                    stack.push(Frame::List(Vec::new()));
+                    None
+                }
+            }
+            Some(b'{') => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(PyErr::new(
+                        PyErrKind::RecursionError,
+                        "maximum recursion depth exceeded while decoding a JSON object from a unicode string",
+                    ));
+                }
+                i = skip_ws(b, i + 1);
+                if b.get(i) == Some(&b'}') {
+                    i += 1;
+                    Some(PyValue::Dict(PyDict::new()))
+                } else {
+                    let (key, next) = object_key(s, i, strict)?;
+                    i = next;
+                    stack.push(Frame::Dict(PyDict::new(), key));
+                    None
+                }
+            }
+            _ => {
+                let (v, next) = scalar(s, i, strict)?;
+                i = next;
+                Some(v)
+            }
+        };
+        // Close containers while a value is complete.
+        while let Some(v) = value.take() {
+            match stack.last_mut() {
+                None => return Ok((v, i)),
+                Some(Frame::List(items)) => {
+                    items.push(v);
+                    i = skip_ws(b, i);
+                    match b.get(i) {
+                        Some(b',') => i = skip_ws(b, i + 1),
+                        Some(b']') => {
+                            i += 1;
+                            if let Some(Frame::List(items)) = stack.pop() {
+                                value = Some(PyValue::List(items));
+                            }
+                        }
+                        _ => return Err(decode_error("Expecting ',' delimiter", i)),
+                    }
+                }
+                Some(Frame::Dict(dict, key)) => {
+                    let key = std::mem::replace(key, PyValue::None);
+                    dict.insert(key, v)?;
+                    i = skip_ws(b, i);
+                    match b.get(i) {
+                        Some(b',') => {
+                            i = skip_ws(b, i + 1);
+                            let (k, next) = object_key(s, i, strict)?;
+                            i = next;
+                            if let Some(Frame::Dict(_, slot)) = stack.last_mut() {
+                                *slot = k;
+                            }
+                        }
+                        Some(b'}') => {
+                            i += 1;
+                            if let Some(Frame::Dict(dict, _)) = stack.pop() {
+                                value = Some(PyValue::Dict(dict));
+                            }
+                        }
+                        _ => return Err(decode_error("Expecting ',' delimiter", i)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Reads `"key" :` and leaves the index at the value (after whitespace).
+fn object_key(s: &str, i: usize, strict: bool) -> Result<(PyValue, usize), PyErr> {
+    let b = s.as_bytes();
+    if b.get(i) != Some(&b'"') {
+        return Err(decode_error(
+            "Expecting property name enclosed in double quotes",
+            i,
+        ));
+    }
+    let (key, next) = string(s, i + 1, strict)?;
+    let mut j = skip_ws(b, next);
+    if b.get(j) != Some(&b':') {
+        return Err(decode_error("Expecting ':' delimiter", j));
+    }
+    j = skip_ws(b, j + 1);
+    Ok((PyValue::Str(key), j))
+}
+
+fn scalar(s: &str, i: usize, strict: bool) -> Result<(PyValue, usize), PyErr> {
+    let b = s.as_bytes();
+    let rest = &s[i.min(s.len())..];
+    let word = |w: &str, v: PyValue| rest.starts_with(w).then(|| (v, i + w.len()));
+    let found = match b.get(i) {
+        Some(b'"') => {
+            let (text, next) = string(s, i + 1, strict)?;
+            return Ok((PyValue::Str(text), next));
+        }
+        Some(b'n') => word("null", PyValue::None),
+        Some(b't') => word("true", PyValue::Bool(true)),
+        Some(b'f') => word("false", PyValue::Bool(false)),
+        Some(b'N') => word("NaN", PyValue::Float(f64::NAN)),
+        Some(b'I') => word("Infinity", PyValue::Float(f64::INFINITY)),
+        Some(b'-') if rest.starts_with("-Infinity") => {
+            Some((PyValue::Float(f64::NEG_INFINITY), i + 9))
+        }
+        Some(c) if *c == b'-' || c.is_ascii_digit() => number(s, i)?,
+        _ => None,
+    };
+    found.ok_or_else(|| decode_error("Expecting value", i))
+}
+
+fn number(s: &str, start: usize) -> Result<Option<(PyValue, usize)>, PyErr> {
+    let b = s.as_bytes();
+    let mut i = start;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match b.get(i) {
+        Some(b'0') => i += 1,
+        Some(c) if c.is_ascii_digit() => {
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return Ok(None),
+    }
+    let mut is_float = false;
+    if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        is_float = true;
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if b.get(j).is_some_and(u8::is_ascii_digit) {
+            while b.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            is_float = true;
+            i = j;
+        }
+    }
+    let text = &s[start..i];
+    let value = if is_float {
+        PyValue::Float(parse_float(text)?)
+    } else {
+        PyValue::Int(parse_int(text)?)
+    };
+    Ok(Some((value, i)))
+}
+
+fn hex4(s: &str, i: usize) -> Option<u32> {
+    let h = s.get(i..i + 4)?;
+    if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(h, 16).ok()
+}
+
+// Decodes a string body starting after the opening quote.
+fn string(s: &str, start: usize, strict: bool) -> Result<(String, usize), PyErr> {
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut i = start;
+    loop {
+        let run = i;
+        while i < b.len() && b[i] != b'"' && b[i] != b'\\' && (!strict || b[i] >= 0x20) {
+            i += 1;
+        }
+        out.push_str(&s[run..i]);
+        match b.get(i) {
+            None => {
+                return Err(decode_error(
+                    "Unterminated string starting at",
+                    start.saturating_sub(1),
+                ));
+            }
+            Some(b'"') => return Ok((out, i + 1)),
+            Some(b'\\') => {
+                let esc = b.get(i + 1).copied();
+                i += 2;
+                let c = match esc {
+                    Some(b'"') => '"',
+                    Some(b'\\') => '\\',
+                    Some(b'/') => '/',
+                    Some(b'b') => '\u{8}',
+                    Some(b'f') => '\u{c}',
+                    Some(b'n') => '\n',
+                    Some(b'r') => '\r',
+                    Some(b't') => '\t',
+                    Some(b'u') => {
+                        let hi = hex4(s, i)
+                            .ok_or_else(|| decode_error("Invalid \\uXXXX escape", i - 1))?;
+                        i += 4;
+                        let mut cp = hi;
+                        if (0xD800..0xDC00).contains(&hi)
+                            && s.get(i..i + 2) == Some("\\u")
+                            && let Some(lo) = hex4(s, i + 2)
+                            && (0xDC00..0xE000).contains(&lo)
+                        {
+                            cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                            i += 6;
+                        }
+                        char::from_u32(cp).unwrap_or('\u{fffd}')
+                    }
+                    _ => return Err(decode_error("Invalid \\escape", i - 2)),
+                };
+                out.push(c);
+            }
+            Some(_) => return Err(decode_error("Invalid control character at", i)),
+        }
+    }
+}
+
+/// `json.dumps(v, ensure_ascii=False)`.
+pub fn dumps(v: &PyValue) -> Result<String, PyErr> {
+    enum Item<'a> {
+        Value(&'a PyValue, usize),
+        Raw(std::borrow::Cow<'static, str>),
+    }
+    let mut out = String::new();
+    let mut stack = vec![Item::Value(v, 0)];
+    while let Some(item) = stack.pop() {
+        let (v, depth) = match item {
+            Item::Raw(text) => {
+                out.push_str(&text);
+                continue;
+            }
+            Item::Value(v, depth) => (v, depth),
+        };
+        match v {
+            PyValue::List(items) | PyValue::Tuple(items) => {
+                if depth >= MAX_DEPTH {
+                    return Err(PyErr::new(
+                        PyErrKind::RecursionError,
+                        "maximum recursion depth exceeded",
+                    ));
+                }
+                out.push('[');
+                stack.push(Item::Raw("]".into()));
+                for (n, x) in items.iter().enumerate().rev() {
+                    stack.push(Item::Value(x, depth + 1));
+                    if n > 0 {
+                        stack.push(Item::Raw(", ".into()));
+                    }
+                }
+            }
+            PyValue::Dict(dict) => {
+                if depth >= MAX_DEPTH {
+                    return Err(PyErr::new(
+                        PyErrKind::RecursionError,
+                        "maximum recursion depth exceeded",
+                    ));
+                }
+                out.push('{');
+                let mut parts = Vec::with_capacity(dict.len());
+                for (k, x) in dict.iter() {
+                    parts.push((key_text(k)?, x));
+                }
+                stack.push(Item::Raw("}".into()));
+                let mut pending: Vec<Item> = Vec::new();
+                for (n, (key, x)) in parts.into_iter().enumerate() {
+                    if n > 0 {
+                        pending.push(Item::Raw(", ".into()));
+                    }
+                    let mut quoted = String::new();
+                    push_quoted(&mut quoted, &key);
+                    quoted.push_str(": ");
+                    pending.push(Item::Raw(quoted.into()));
+                    pending.push(Item::Value(x, depth + 1));
+                }
+                stack.extend(pending.into_iter().rev());
+            }
+            scalar => out.push_str(&scalar_text(scalar)?),
+        }
+    }
+    Ok(out)
+}
+
+fn float_text(x: f64) -> String {
+    if x.is_nan() {
+        "NaN".to_string()
+    } else if x.is_infinite() {
+        if x > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+    } else {
+        float_repr(x)
+    }
+}
+
+fn scalar_text(v: &PyValue) -> Result<String, PyErr> {
+    Ok(match v {
+        PyValue::None => "null".to_string(),
+        PyValue::Bool(true) => "true".to_string(),
+        PyValue::Bool(false) => "false".to_string(),
+        PyValue::Int(i) => i.as_str().to_string(),
+        PyValue::Float(x) => float_text(*x),
+        PyValue::Str(s) => {
+            let mut out = String::new();
+            push_quoted(&mut out, s);
+            out
+        }
+        PyValue::Opaque(name) => {
+            return Err(PyErr::new(
+                PyErrKind::TypeError,
+                format!("Object of type {name} is not JSON serializable"),
+            ));
+        }
+        PyValue::List(_) | PyValue::Tuple(_) | PyValue::Dict(_) => String::new(),
+    })
+}
+
+fn key_text(k: &PyValue) -> Result<String, PyErr> {
+    Ok(match k {
+        PyValue::Str(s) => s.clone(),
+        PyValue::Int(i) => i.as_str().to_string(),
+        PyValue::Float(x) => float_text(*x),
+        PyValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        PyValue::None => "null".to_string(),
+        other => {
+            let name = match other {
+                PyValue::Opaque(n) => n.as_str(),
+                o => o.type_name(),
+            };
+            return Err(PyErr::new(
+                PyErrKind::TypeError,
+                format!("keys must be str, int, float, bool or None, not {name}"),
+            ));
+        }
+    })
+}
+
+fn push_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+```
+
+- [ ] **Step 4: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test py_core --test golden_wire`
+Expected: `golden_wire`: `test result: ok. 1 passed`; `py_core`: `test result: ok. 9 passed`.
+
+- [ ] **Step 5: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 6: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src native/crates/omlx-parse/tests
+git commit -F - <<'MSG'
+feat: add Python str, number and json semantics to omlx-parse
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+
+### Task 3: Python expression subset
+
+**Model:** opus
+**Chain:** protocol-units
+**Depends on:** 2
+
+**Files:**
+- Create: `native/crates/omlx-parse/src/py/expr.rs`
+- Modify: `native/crates/omlx-parse/src/py/mod.rs` (add `pub mod expr;`)
+- Create: `native/crates/omlx-parse/tests/py_expr.rs`
+
+**Interfaces:**
+- Consumes: `py::{PyValue, PyDict, PyInt, PyErr, PyErrKind}`, `py::num::{float_repr, parse_int}` (Task 2).
+- Produces:
+
+```rust
+// src/py/expr.rs
+/// A parsed Python expression (the subset `ast.parse(text, mode="eval")` produces for model output).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Constant(PyValue),                       // None/True/False/int/float/complex(Opaque "complex")/str/bytes(Opaque "bytes")/Ellipsis(Opaque "ellipsis")
+    Name(String),
+    Attribute(Box<Expr>, String),
+    Call { func: Box<Expr>, args: Vec<Expr>, keywords: Vec<Keyword> },
+    List(Vec<Expr>), Tuple(Vec<Expr>), Set(Vec<Expr>),
+    Dict(Vec<(Option<Expr>, Expr)>),         // None key = `**mapping`
+    Starred(Box<Expr>),
+    UnaryOp(UnaryOp, Box<Expr>),
+    BinOp(Box<Expr>, BinOp, Box<Expr>),
+    BoolOp(BoolOp, Vec<Expr>),
+    Compare(Box<Expr>, Vec<(CmpOp, Expr)>),
+    IfExp { test: Box<Expr>, body: Box<Expr>, orelse: Box<Expr> },
+    Subscript(Box<Expr>, Box<Expr>),
+    Slice(Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyword { pub arg: Option<String>, pub value: Expr }   // arg None = `**kwargs`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum UnaryOp { Not, Neg, Pos, Invert }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum BinOp { Add, Sub, Mult, MatMult, Div, FloorDiv, Mod, Pow, LShift, RShift, BitOr, BitXor, BitAnd }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum BoolOp { And, Or }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CmpOp { Eq, NotEq, Lt, LtE, Gt, GtE, Is, IsNot, In, NotIn }
+
+pub const MAX_BRACKET_DEPTH: usize = 200;   // tokenizer limit: 200 nested brackets parse, 201 is SyntaxError
+pub const MAX_UNPARSE_DEPTH: usize = 330;   // deepest node nesting ast.unparse renders: a 331-term `1+...+1` chain renders, 332 is RecursionError
+
+pub fn parse_eval(text: &str) -> Result<Expr, PyErr>;   // ast.parse(text, mode="eval").body; SyntaxError on failure
+pub fn literal_eval_expr(e: &Expr) -> Result<PyValue, PyErr>;
+pub fn literal_eval(text: &str) -> Result<PyValue, PyErr>; // ast.literal_eval(text) on a str (strips leading spaces/tabs first, like Python)
+pub fn unparse(e: &Expr) -> Result<String, PyErr>;      // ast.unparse(e); RecursionError past MAX_UNPARSE_DEPTH
+pub fn str_repr(s: &str) -> String;                     // repr(str)
+```
+
+**Semantics:**
+- Tokens: Python 3.12 numbers (decimal with `_`, `0x`/`0o`/`0b`, floats, exponents, `j` imaginary), string literals with prefixes `r`, `u`, `b`, `rb`, `br` (case-insensitive) in single, double and triple quotes with all escapes (`\n`, `\t`, `\xhh`, `\uXXXX`, `\UXXXXXXXX`, `\N{...}` may be rejected as SyntaxError, octal), implicit concatenation of adjacent strings (`'a' 'b'` is `"ab"`; mixing bytes and str is SyntaxError), identifiers per `str.isidentifier` (approximate XID_Start/XID_Continue with `char::is_alphabetic`/`char::is_alphanumeric` plus `_`; rare combining marks are an accepted divergence), operators, and newlines inside brackets. f-strings, lambda, comprehensions, walrus, `await`, `yield` are SyntaxError (accepted divergence, recorded in INVENTORY.md).
+- Precedence is Python's: `if-else` < `or` < `and` < `not` < comparisons < `|` < `^` < `&` < shifts < `+ -` < `* @ / // %` < unary `+ - ~` < `**` (right-assoc, binds tighter than unary on its left: `-2**2` is `-(2**2)`) < await/primary (calls, attributes, subscripts).
+- Depth: more than `MAX_BRACKET_DEPTH` open brackets at once is SyntaxError (`too many nested parentheses`). The parser must use an explicit stack or bounded recursion so a 9,996-term `1+1+...` chain parses without overflowing the Rust stack (Python parses it). `unparse` counts node nesting depth and returns RecursionError when it exceeds `MAX_UNPARSE_DEPTH` (measured on Python 3.12.3 both at top level and inside `_parse_hermes_tool_calls`: 331 terms render, 332 raise); for other node kinds the exact Python threshold is an accepted divergence. `unparse` itself must not recurse deeper than `MAX_UNPARSE_DEPTH` Rust frames.
+- `literal_eval_expr`: Constant, Tuple, List, Set (Opaque "set"), Dict (keys must be hashable: `{[1]: 2}` is TypeError; duplicate keys follow `PyDict`), unary `+`/`-` on a numeric Constant (`-(1)` is `-1`, `- -1` is ValueError because the operand is not a Constant), `Constant +/- Constant` only when left is int/float and right is complex (else ValueError), everything else ValueError `malformed node or string`. Complex and bytes values are `Opaque("complex")`/`Opaque("bytes")`.
+- `unparse`: Python 3.12 `ast.unparse` output: minimal parentheses by precedence (`2 ** (-1)` keeps its parens, `--1` stays `--1`), strings with `repr` quoting (`str_repr`: prefer single quotes, switch to double quotes when the text has `'` and no `"`, escape `\\`, the chosen quote, `\n`, `\r`, `\t`, other non-printable chars as `\xhh`/`\uXXXX`/`\UXXXXXXXX`), `u'x'` keeps the `u` prefix, raw strings are re-quoted (`r'\d'` becomes `'\\d'`), ints in decimal (`0x1F` is `31`), floats by `float_repr` (`inf` as `1e309`), keyword arguments as `k=v`, `*a`, `**k`, `x and y or z`, `a if b else c`, tuples parenthesised except as subscripts.
+
+- [ ] **Step 1: Write the failing tests.** Create `native/crates/omlx-parse/tests/py_expr.rs` (every expected value was produced by Python 3.12.3 `ast`):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::to_wire;
+use omlx_parse::py::PyErrKind;
+use omlx_parse::py::expr::{
+    MAX_BRACKET_DEPTH, MAX_UNPARSE_DEPTH, literal_eval, parse_eval, str_repr, unparse,
+};
+use serde_json::json;
+
+#[test]
+fn literal_eval_matches_python() {
+    let cases = [
+        ("0x1F", json!(31)),
+        ("1_000", json!(1000)),
+        ("1e3", json!({"$float": "1000.0"})),
+        ("2j", json!({"$opaque": "complex"})),
+        ("1+2j", json!({"$opaque": "complex"})),
+        ("b'abc'", json!({"$opaque": "bytes"})),
+        ("{1, 2}", json!({"$opaque": "set"})),
+        ("...", json!({"$opaque": "ellipsis"})),
+        ("'a' 'b'", json!("ab")),
+        ("-(1)", json!(-1)),
+        (
+            "(1, 'x', [None, True])",
+            json!({"$tuple": [1, "x", [null, true]]}),
+        ),
+        ("{'a': 1, 'a': 2}", json!({"a": 2})),
+        ("{1: 'a', True: 'b'}", json!({"$dict": [[1, "b"]]})),
+        ("  [1]", json!([1])),
+        ("'\\u00e9\\n'", json!("é\n")),
+    ];
+    for (text, want) in cases {
+        assert_eq!(to_wire(&literal_eval(text).unwrap()), want, "{text}");
+    }
+    let errors = [
+        ("- -1", PyErrKind::ValueError),
+        ("1+1", PyErrKind::ValueError),
+        ("x", PyErrKind::ValueError),
+        ("{[1]: 2}", PyErrKind::TypeError),
+        ("1 +", PyErrKind::SyntaxError),
+        ("(1", PyErrKind::SyntaxError),
+    ];
+    for (text, kind) in errors {
+        assert_eq!(literal_eval(text).unwrap_err().kind, kind, "{text}");
+    }
+}
+
+#[test]
+fn unparse_matches_python() {
+    let cases = [
+        ("1 + 1", "1 + 1"),
+        ("2**-1", "2 ** (-1)"),
+        ("--1", "--1"),
+        ("u'x'", "u'x'"),
+        (r"r'\d'", r"'\\d'"),
+        ("0x1F", "31"),
+        ("x and y or z", "x and y or z"),
+        ("a if b else c", "a if b else c"),
+        ("f(*a)", "f(*a)"),
+        ("f(**k)", "f(**k)"),
+        ("os.path.join('a', b=2)", "os.path.join('a', b=2)"),
+        ("[1, (2, 3)]", "[1, (2, 3)]"),
+        ("d['k'][1:2]", "d['k'][1:2]"),
+        ("-2**2", "-2 ** 2"),
+        ("1e400", "1e309"),
+    ];
+    for (text, want) in cases {
+        assert_eq!(unparse(&parse_eval(text).unwrap()).unwrap(), want, "{text}");
+    }
+}
+
+#[test]
+fn str_repr_matches_python() {
+    assert_eq!(str_repr("a"), "'a'");
+    assert_eq!(str_repr("it's"), "\"it's\"");
+    assert_eq!(str_repr("a'b\"c"), "'a\\'b\"c'");
+    assert_eq!(str_repr("x\n\t\\é\u{7}"), "'x\\n\\t\\\\é\\x07'");
+}
+
+#[test]
+fn hermes_depth_limits() {
+    let nested = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+    assert!(parse_eval(&nested(MAX_BRACKET_DEPTH)).is_ok());
+    assert_eq!(
+        parse_eval(&nested(MAX_BRACKET_DEPTH + 1)).unwrap_err().kind,
+        PyErrKind::SyntaxError
+    );
+    let chain = |n: usize| vec!["1"; n].join("+");
+    let long = parse_eval(&chain(9996)).unwrap();
+    assert_eq!(unparse(&long).unwrap_err().kind, PyErrKind::RecursionError);
+    assert_eq!(MAX_UNPARSE_DEPTH, 330);
+    assert_eq!(
+        unparse(&parse_eval(&chain(331)).unwrap()).unwrap().len(),
+        331 * 4 - 3
+    );
+    assert_eq!(
+        unparse(&parse_eval(&chain(332)).unwrap()).unwrap_err().kind,
+        PyErrKind::RecursionError
+    );
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test py_expr`
+Expected: compile error, `unresolved import omlx_parse::py::expr`.
+
+- [ ] **Step 2: Implement** `src/py/expr.rs` to the interface and semantics above (tokenizer, Pratt or precedence-climbing parser with an explicit depth counter, `literal_eval_expr`, `unparse` with a depth counter that returns `RecursionError` beyond `MAX_UNPARSE_DEPTH`). Add `pub mod expr;` to `src/py/mod.rs`. If the file passes 700 lines, split the tokenizer into `src/py/expr_lex.rs` (declare it in `py/mod.rs` as `pub(crate) mod expr_lex;`).
+
+- [ ] **Step 3: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test py_expr --test py_core`
+Expected: `py_expr`: `test result: ok. 4 passed`; `py_core`: `test result: ok. 9 passed`.
+
+- [ ] **Step 4: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 5: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src/py native/crates/omlx-parse/tests/py_expr.rs
+git commit -F - <<'MSG'
+feat: add Python expression subset for literal_eval and unparse
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
