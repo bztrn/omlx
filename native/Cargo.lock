@@ -1256,6 +1256,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonschema",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tempfile",
