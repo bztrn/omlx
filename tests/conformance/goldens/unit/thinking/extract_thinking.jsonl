@@ -1,0 +1,83 @@
+{"args": {"text": "<think>reasoning</think>Answer"}, "out": ["reasoning", "Answer"]}
+{"args": {"text": "<mm:think>reasoning</mm:think>Answer"}, "out": ["reasoning", "Answer"]}
+{"args": {"text": "Just a normal answer"}, "out": ["", "Just a normal answer"]}
+{"args": {"text": ""}, "out": ["", ""]}
+{"args": {"text": "<think></think>Answer"}, "out": ["", "Answer"]}
+{"args": {"text": "<think>reasoning</think>"}, "out": ["reasoning", ""]}
+{"args": {"text": "<think>\nLet me think...\nStep 1\nStep 2\n</think>Final answer"}, "out": ["Let me think...\nStep 1\nStep 2", "Final answer"]}
+{"args": {"text": "<think>\nthe whole answer body"}, "out": ["", "the whole answer body"]}
+{"args": {"text": "reasoning content</think>Answer"}, "out": ["reasoning content", "Answer"]}
+{"args": {"text": "<think>first</think>middle<think>second</think>end"}, "out": ["first\nsecond", "middleend"]}
+{"args": {"text": "<think>9.9 > 9.11 because...</think>9.9 is greater."}, "out": ["9.9 > 9.11 because...", "9.9 is greater."]}
+{"args": {"text": "<think>\nLet me reason...\n</think>\nFinal answer."}, "out": ["Let me reason...", "Final answer."]}
+{"args": {"text": "just the reasoning"}, "out": ["", "just the reasoning"]}
+{"args": {"text": "thought process</think>visible answer"}, "out": ["thought process", "visible answer"]}
+{"args": {"text": "<think>unfinished", "truncated": true}, "out": ["unfinished", ""]}
+{"args": {"text": "<think>unfinished</thi", "truncated": true}, "out": ["unfinished</thi", ""]}
+{"args": {"text": "<think>done</think>answer", "truncated": true}, "out": ["done", "answer"]}
+{"args": {"text": "<think>first</think>answer<think>second", "truncated": true}, "out": ["first\nsecond", "answer"]}
+{"args": {"text": "plain answer", "truncated": true}, "out": ["", "plain answer"]}
+{"args": {"text": "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again", "start_in_thinking": false, "leading_only": true}, "out": ["", "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again"]}
+{"args": {"text": "<think>\nplan\n</think>\n\nUse <think>x</think> here", "start_in_thinking": false, "leading_only": true}, "out": ["plan", "Use <think>x</think> here"]}
+{"args": {"text": "</think>\n\nUse <think>x</think> here", "start_in_thinking": false, "leading_only": true}, "out": ["", "Use <think>x</think> here"]}
+{"args": {"text": "reason</think>answer <think>", "start_in_thinking": true, "leading_only": true}, "out": ["reason", "answer <think>"]}
+{"args": {"text": "<think>\nreason</think>answer", "start_in_thinking": true, "leading_only": true}, "out": ["reason", "answer"]}
+{"args": {"text": "unfinished", "truncated": true, "start_in_thinking": true}, "out": ["unfinished", ""]}
+{"args": {"text": "first</think>answer<think>second", "truncated": true, "start_in_thinking": true}, "out": ["first\nsecond", "answer"]}
+{"args": {"text": "done</think>answer", "truncated": false, "start_in_thinking": true}, "out": ["done", "answer"]}
+{"args": {"text": "first</think>answer<think>second</think>more", "truncated": false, "start_in_thinking": true}, "out": ["first\nsecond", "answermore"]}
+{"args": {"text": "never closed", "truncated": false, "start_in_thinking": true}, "out": ["", "never closed"]}
+{"args": {"text": "<think>echoed</think>answer", "truncated": false, "start_in_thinking": true}, "out": ["echoed", "answer"]}
+{"args": {"text": "\n<think>echoed</think>answer", "truncated": false, "start_in_thinking": true}, "out": ["echoed", "answer"]}
+{"args": {"text": "<mm:think>echoed</mm:think>answer", "truncated": false, "start_in_thinking": true}, "out": ["echoed", "answer"]}
+{"args": {"text": "<think>\nplan\n</think>\n\nBEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER", "leading_only": true}, "out": ["plan", "BEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER"]}
+{"args": {"text": "<think>reasoning</think>answer", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["reasoning", "answer"]}
+{"args": {"text": "<think>reasoning</think>answer", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["reasoning", "answer"]}
+{"args": {"text": "Hello, world!", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "Hello, world!"]}
+{"args": {"text": "Hello, world!", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["", "Hello, world!"]}
+{"args": {"text": "", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", ""]}
+{"args": {"text": "", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["", ""]}
+{"args": {"text": "<think>Let me think more</think>", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["Let me think more", ""]}
+{"args": {"text": "<think>Let me think more</think>", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["Let me think more", ""]}
+{"args": {"text": "Hello <", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "Hello <"]}
+{"args": {"text": "Hello <", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["", "Hello <"]}
+{"args": {"text": "a < b and c > d", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "a < b and c > d"]}
+{"args": {"text": "a < b and c > d", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["", "a < b and c > d"]}
+{"args": {"text": "<think>step1</think>The answer is 42.", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["step1", "The answer is 42."]}
+{"args": {"text": "<think>step1</think>The answer is 42.", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["step1", "The answer is 42."]}
+{"args": {"text": "<think>if x > 0 then y < 10", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "if x > 0 then y < 10"]}
+{"args": {"text": "<think>if x > 0 then y < 10", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["if x > 0 then y < 10", ""]}
+{"args": {"text": "<think>Hello world this is the body of the response.", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "Hello world this is the body of the response."]}
+{"args": {"text": "<think>Hello world this is the body of the response.", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["Hello world this is the body of the response.", ""]}
+{"args": {"text": "<think>r1</think>answer", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["r1", "answer"]}
+{"args": {"text": "<think>r1</think>answer", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["r1", "answer"]}
+{"args": {"text": "answer text", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "answer text"]}
+{"args": {"text": "answer text", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["", "answer text"]}
+{"args": {"text": "<think>\nThe user wants me to calculate 2+2.\nLet me think...\n2+2 = 4\n</think>\nThe answer is **4**.", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["The user wants me to calculate 2+2.\nLet me think...\n2+2 = 4", "The answer is **4**."]}
+{"args": {"text": "<think>\nThe user wants me to calculate 2+2.\nLet me think...\n2+2 = 4\n</think>\nThe answer is **4**.", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["The user wants me to calculate 2+2.\nLet me think...\n2+2 = 4", "The answer is **4**."]}
+{"args": {"text": "step 1 step 2", "truncated": false, "start_in_thinking": true, "leading_only": false}, "out": ["", "step 1 step 2"]}
+{"args": {"text": "step 1 step 2", "truncated": true, "start_in_thinking": true, "leading_only": false}, "out": ["step 1 step 2", ""]}
+{"args": {"text": "body</think>answer", "truncated": false, "start_in_thinking": true, "leading_only": false}, "out": ["body", "answer"]}
+{"args": {"text": "body</think>answer", "truncated": true, "start_in_thinking": true, "leading_only": false}, "out": ["body", "answer"]}
+{"args": {"text": "the whole answer never closed", "truncated": false, "start_in_thinking": true, "leading_only": false}, "out": ["", "the whole answer never closed"]}
+{"args": {"text": "the whole answer never closed", "truncated": true, "start_in_thinking": true, "leading_only": false}, "out": ["the whole answer never closed", ""]}
+{"args": {"text": "<think>open but never closed", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "open but never closed"]}
+{"args": {"text": "<think>open but never closed", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["open but never closed", ""]}
+{"args": {"text": "<think>unfinished</thi", "truncated": false, "start_in_thinking": false, "leading_only": false}, "out": ["", "unfinished</thi"]}
+{"args": {"text": "<think>unfinished</thi", "truncated": true, "start_in_thinking": false, "leading_only": false}, "out": ["unfinished</thi", ""]}
+{"args": {"text": "unfinished</thi", "truncated": false, "start_in_thinking": true, "leading_only": false}, "out": ["", "unfinished</thi"]}
+{"args": {"text": "unfinished</thi", "truncated": true, "start_in_thinking": true, "leading_only": false}, "out": ["unfinished</thi", ""]}
+{"args": {"text": "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again", "truncated": false, "start_in_thinking": false, "leading_only": true}, "out": ["", "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again"]}
+{"args": {"text": "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again", "truncated": true, "start_in_thinking": false, "leading_only": true}, "out": ["", "```python\n# Strip ``<think>...</think>`` spans.\n```\nand <think> again"]}
+{"args": {"text": "<think>\nplan\n</think>\n\nUse <think>x</think> here", "truncated": false, "start_in_thinking": false, "leading_only": true}, "out": ["plan", "Use <think>x</think> here"]}
+{"args": {"text": "<think>\nplan\n</think>\n\nUse <think>x</think> here", "truncated": true, "start_in_thinking": false, "leading_only": true}, "out": ["plan", "Use <think>x</think> here"]}
+{"args": {"text": "</think>\n\nUse <think>x</think> here", "truncated": false, "start_in_thinking": false, "leading_only": true}, "out": ["", "Use <think>x</think> here"]}
+{"args": {"text": "</think>\n\nUse <think>x</think> here", "truncated": true, "start_in_thinking": false, "leading_only": true}, "out": ["", "Use <think>x</think> here"]}
+{"args": {"text": "reason</think>answer <think>", "truncated": false, "start_in_thinking": true, "leading_only": true}, "out": ["reason", "answer <think>"]}
+{"args": {"text": "reason</think>answer <think>", "truncated": true, "start_in_thinking": true, "leading_only": true}, "out": ["reason", "answer <think>"]}
+{"args": {"text": "<think>\nreason</think>answer", "truncated": false, "start_in_thinking": true, "leading_only": true}, "out": ["reason", "answer"]}
+{"args": {"text": "<think>\nreason</think>answer", "truncated": true, "start_in_thinking": true, "leading_only": true}, "out": ["reason", "answer"]}
+{"args": {"text": "unfinished", "truncated": false, "start_in_thinking": true, "leading_only": false}, "out": ["", "unfinished"]}
+{"args": {"text": "unfinished", "truncated": true, "start_in_thinking": true, "leading_only": false}, "out": ["unfinished", ""]}
+{"args": {"text": "done</think>answer", "truncated": false, "start_in_thinking": true, "leading_only": false}, "out": ["done", "answer"]}
+{"args": {"text": "done</think>answer", "truncated": true, "start_in_thinking": true, "leading_only": false}, "out": ["done", "answer"]}

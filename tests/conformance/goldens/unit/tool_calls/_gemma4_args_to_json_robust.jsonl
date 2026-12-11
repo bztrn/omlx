@@ -1,0 +1,24 @@
+{"args": {"args_str": "{query: <|\"|>test search<|\"|>}"}, "native": [], "k2": [], "out": {"query": "test search"}}
+{"args": {"args_str": "{location: Tokyo}"}, "native": [], "k2": [], "out": {"location": "Tokyo"}}
+{"args": {"args_str": "{city: New York}"}, "native": [], "k2": [], "out": {"city": "New York"}}
+{"args": {"args_str": "{count: 5}"}, "native": [], "k2": [], "out": {"count": 5}}
+{"args": {"args_str": "{verbose: true}"}, "native": [], "k2": [], "out": {"verbose": true}}
+{"args": {"args_str": "{data: null}"}, "native": [], "k2": [], "out": {"data": null}}
+{"args": {"args_str": "{query: <|\"|>hello<|\"|>, count: 5}"}, "native": [], "k2": [], "out": {"query": "hello", "count": 5}}
+{"args": {"args_str": "{\"query\": \"hello\"}"}, "native": [], "k2": [], "out": {"query": "hello"}}
+{"args": {"args_str": "{}"}, "native": [], "k2": [], "out": {}}
+{"args": {"args_str": "{filename: 'output.pdf', title: 'My Doc'}"}, "native": [], "k2": [], "out": {"filename": "output.pdf", "title": "My Doc"}}
+{"args": {"args_str": "{content: 'a, b: and more', x: 1}"}, "native": [], "k2": [], "out": {"content": "a, b: and more", "x": 1}}
+{"args": {"args_str": "{content: 'has a { brace and } close'}"}, "native": [], "k2": [], "out": {"content": "has a { brace and } close"}}
+{"args": {"args_str": "{msg: 'don't worry, be happy'}"}, "native": [], "k2": [], "out": {"msg": "don't worry, be happy"}}
+{"args": {"args_str": "{a: it's ok, b: don't}"}, "native": [], "k2": [], "out": {"a": "it's ok", "b": "don't"}}
+{"args": {"args_str": "{a: <|\"|>has a { brace<|\"|>}"}, "native": [], "k2": [], "out": {"a": "has a { brace"}}
+{"args": {"args_str": "{files: ['a.txt', 'b.txt'], counts: [1, 2]}"}, "native": [], "k2": [], "out": {"files": ["a.txt", "b.txt"], "counts": [1, 2]}}
+{"args": {"args_str": "{opts: {size: 'a4, landscape', deep: {x: 1}}}"}, "native": [], "k2": [], "out": {"opts": {"size": "a4, landscape", "deep": {"x": 1}}}}
+{"args": {"args_str": "{a: <|\"|>x<|\"|>, b: 'y', c: bare, d: 5, e: true}"}, "native": [], "k2": [], "out": {"a": "x", "b": "y", "c": "bare", "d": 5, "e": true}}
+{"args": {"args_str": "{flag: True}"}, "native": [], "k2": [], "out": {"flag": true}}
+{"args": {"args_str": "{a: <|\"|>captured<|\"|>, b: \u00000\u0000}"}, "native": [], "k2": [], "out": {"a": "captured", "b": "\u00000\u0000"}}
+{"args": {"args_str": "{expr: f(x)}"}, "native": [], "k2": [], "out": {"expr": "f(x)"}}
+{"args": {"args_str": "{a: 'x', b: 'y'}"}, "native": [], "k2": [], "out": {"a": "x", "b": "y"}}
+{"args": {"args_str": "(a=<|\"|>captured<|\"|>, b=\u00000\u0000)"}, "native": [], "k2": [], "out": {"a": "captured", "b": "\u00000\u0000"}}
+{"args": {"args_str": "{\"a\": 1}"}, "native": [], "k2": [], "out": {"a": 1}}

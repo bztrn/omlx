@@ -1,0 +1,6 @@
+{"args": {"text": "Hello [Tool call: get_weather({\"city\":\"Tokyo\"})] done"}, "native": [], "k2": [], "out": {"$tuple": ["Hello  done", [{"$call": ["get_weather", "{\"city\": \"Tokyo\"}"]}]]}}
+{"args": {"text": "Next [Tool call: mcp__notebooklm__chat_configure] done"}, "native": [], "k2": [], "out": {"$tuple": ["Next  done", [{"$call": ["mcp__notebooklm__chat_configure", "{}"]}]]}}
+{"args": {"text": "Next [Calling tool: do_thing] done"}, "native": [], "k2": [], "out": {"$tuple": ["Next  done", [{"$call": ["do_thing", "{}"]}]]}}
+{"args": {"text": "[Calling tool: get_weather({\"city\":\"SF\"})]"}, "native": [], "k2": [], "out": {"$tuple": ["", [{"$call": ["get_weather", "{\"city\": \"SF\"}"]}]]}}
+{"args": {"text": "[Tool call: tool_a({\"x\":1})] middle [Calling tool: tool_b({\"y\":2})]"}, "native": [], "k2": [], "out": {"$tuple": ["middle", [{"$call": ["tool_a", "{\"x\": 1}"]}, {"$call": ["tool_b", "{\"y\": 2}"]}]]}}
+{"args": {"text": "Just some regular text"}, "native": [], "k2": [], "out": {"$tuple": ["Just some regular text", null]}}

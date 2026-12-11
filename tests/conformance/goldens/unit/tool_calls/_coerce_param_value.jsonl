@@ -1,0 +1,20 @@
+{"args": {"val": "7", "key": "count", "props": {"count": {"type": "integer"}, "ratio": {"type": "number"}, "flag": {"type": "boolean"}}, "func_name": "t"}, "native": [], "k2": [], "out": 7}
+{"args": {"val": "2.5", "key": "ratio", "props": {"count": {"type": "integer"}, "ratio": {"type": "number"}, "flag": {"type": "boolean"}}, "func_name": "t"}, "native": [], "k2": [], "out": {"$float": "2.5"}}
+{"args": {"val": "3.0", "key": "ratio", "props": {"count": {"type": "integer"}, "ratio": {"type": "number"}, "flag": {"type": "boolean"}}, "func_name": "t"}, "native": [], "k2": [], "out": 3}
+{"args": {"val": "true", "key": "flag", "props": {"count": {"type": "integer"}, "ratio": {"type": "number"}, "flag": {"type": "boolean"}}, "func_name": "t"}, "native": [], "k2": [], "out": true}
+{"args": {"val": "null", "key": "count", "props": {"count": {"type": "integer"}, "ratio": {"type": "number"}, "flag": {"type": "boolean"}}, "func_name": "t"}, "native": [], "k2": [], "out": null}
+{"args": {"val": "\"SF\"", "key": "city", "props": {"city": {"type": "string"}}, "func_name": "t"}, "native": [], "k2": [], "out": "SF"}
+{"args": {"val": "\"\"", "key": "city", "props": {"city": {"type": "string"}}, "func_name": "t"}, "native": [], "k2": [], "out": ""}
+{"args": {"val": "\"he said \\\"hi\\\"\"", "key": "city", "props": {"city": {"type": "string"}}, "func_name": "t"}, "native": [], "k2": [], "out": "he said \"hi\""}
+{"args": {"val": "SF", "key": "city", "props": {"city": {"type": "string"}}, "func_name": "t"}, "native": [], "k2": [], "out": "SF"}
+{"args": {"val": "42", "key": "city", "props": {"city": {"type": "string"}}, "func_name": "t"}, "native": [], "k2": [], "out": "42"}
+{"args": {"val": "{\"a\": 1}", "key": "city", "props": {"city": {"type": "string"}}, "func_name": "t"}, "native": [], "k2": [], "out": "{\"a\": 1}"}
+{"args": {"val": "\"unterminated", "key": "city", "props": {"city": {"type": "string"}}, "func_name": "t"}, "native": [], "k2": [], "out": "\"unterminated"}
+{"args": {"val": "hello", "key": "v", "props": {"v": {"type": ["string", "null"]}}, "func_name": "t"}, "native": [], "k2": [], "out": "hello"}
+{"args": {"val": "123", "key": "v", "props": {"v": {"type": ["string", "null"]}}, "func_name": "t"}, "native": [], "k2": [], "out": "123"}
+{"args": {"val": "123", "key": "v", "props": {"v": {"type": ["unknown"]}}, "func_name": "f"}, "native": [], "k2": [], "out": 123}
+{"args": {"val": "123", "key": "v", "props": {"v": {"type": [null]}}, "func_name": "f"}, "native": [], "k2": [], "out": 123}
+{"args": {"val": "123", "key": "v", "props": {"v": {"type": []}}, "func_name": "f"}, "native": [], "k2": [], "out": 123}
+{"args": {"val": "123", "key": "v", "props": {"v": {"type": [{"type": "string"}]}}, "func_name": "f"}, "native": [], "k2": [], "out": 123}
+{"args": {"val": "{\"a\": 1}", "key": "v", "props": {"v": {"anyOf": [{"$dict": [["$ref", "#/$defs/M"]]}, {"type": "null"}]}}, "func_name": "f"}, "native": [], "k2": [], "out": {"a": 1}}
+{"args": {"val": "1", "key": "v", "props": {"v": {"anyOf": [{"enum": [1, 2]}, {"type": "null"}]}}, "func_name": "f"}, "native": [], "k2": [], "out": 1}

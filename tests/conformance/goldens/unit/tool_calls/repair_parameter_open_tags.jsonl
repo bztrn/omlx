@@ -1,0 +1,3 @@
+{"args": {"text": "<parameter=proxy>\n</parameter>"}, "native": [], "k2": [], "out": "<parameter=proxy>\n</parameter>"}
+{"args": {"text": "<parameter=proxy>http://host:port</parameter>"}, "native": [], "k2": [], "out": "<parameter=proxy>http://host:port</parameter>"}
+{"args": {"text": "<function=bash>\n<parameter=command>ls -la</parameter>"}, "native": [], "k2": [], "out": "<function=bash>\n<parameter=command>ls -la</parameter>"}
