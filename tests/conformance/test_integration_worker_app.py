@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker mode serves EWP v1 under /_engine/v1 beside the public app."""
 
+import json
 import os
+from types import SimpleNamespace
 
 import httpx
 import mlx.core as mx
 import pytest
 
 from omlx import cli, server
+from omlx.api.openai_models import ChatCompletionRequest
+from omlx.model_settings import ModelSettings
+
+MODEL = "tiny-llama"
+SETTINGS = {"temperature": 0.3, "top_k": 7, "max_tokens": 64}
 
 
 @pytest.fixture
@@ -103,3 +110,134 @@ def test_worker_socket_serves_the_worker_app(tmp_path):
     finally:
         for sock in sockets:
             sock.close()
+
+
+class RecordingEngine:
+    """An engine that records the keyword arguments of each chat stream."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def stream_chat(self, messages, tools=None, **kwargs):
+        self.calls.append(kwargs)
+        yield SimpleNamespace(
+            new_text="ok",
+            finished=True,
+            finish_reason="stop",
+            prompt_tokens=1,
+            completion_tokens=1,
+            cached_tokens=0,
+            tool_calls=None,
+        )
+
+
+class StubPool:
+    """The parts of the engine pool the EWP router and the settings lookup use."""
+
+    def __init__(self, engine: RecordingEngine) -> None:
+        self.engine = engine
+
+    def get_entry(self, model_id):
+        return None
+
+    def resolve_model_id(self, model_id, settings_manager):
+        return model_id
+
+    async def get_engine(self, model_id, _lease=False):
+        return self.engine
+
+    async def release_engine(self, model_id):
+        return None
+
+
+def use_settings(monkeypatch, **fields) -> None:
+    settings = ModelSettings(**fields)
+    manager = SimpleNamespace(
+        get_settings=lambda model_id: settings if model_id == MODEL else None
+    )
+    monkeypatch.setattr(server._server_state, "settings_manager", manager)
+    monkeypatch.setattr(server._server_state, "sampling", server.SamplingDefaults())
+
+
+async def test_the_worker_app_completes_sampling_from_the_model_settings(
+    monkeypatch,
+):
+    engine = RecordingEngine()
+    monkeypatch.setattr(server._server_state, "engine_pool", StubPool(engine))
+    use_settings(monkeypatch, **SETTINGS)
+    transport = httpx.ASGITransport(app=server.create_worker_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://w") as client:
+        response = await client.post(
+            "/_engine/v1/generations",
+            json={
+                "id": "wired",
+                "model": MODEL,
+                "input": {
+                    "type": "chat",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            },
+        )
+    assert response.status_code == 200
+    out = [
+        frame for frame in response.text.split("\n\n") if frame.startswith("event: out")
+    ]
+    assert json.loads(out[0].split("data: ", 1)[1])["finished"] is True
+    assert engine.calls == [
+        {
+            "temperature": 0.3,
+            "top_p": 0.95,
+            "top_k": 7,
+            "repetition_penalty": 1.0,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "max_tokens": 64,
+            "xtc_probability": 0.0,
+            "xtc_threshold": 0.1,
+        }
+    ]
+
+
+def route_sampling(explicit: dict) -> dict:
+    """What the chat route passes to get_sampling_params for the same request."""
+    request = ChatCompletionRequest(
+        model=MODEL, messages=[{"role": "user", "content": "hi"}], **explicit
+    )
+    values = server.get_sampling_params(
+        request.temperature,
+        request.top_p,
+        request.model,
+        req_top_k=getattr(request, "top_k", None),
+        req_repetition_penalty=getattr(request, "repetition_penalty", None),
+        req_min_p=getattr(request, "min_p", None),
+        req_presence_penalty=getattr(request, "presence_penalty", None),
+        req_frequency_penalty=getattr(request, "frequency_penalty", None),
+        req_max_tokens=request.max_tokens,
+        req_xtc_probability=getattr(request, "xtc_probability", None),
+        req_xtc_threshold=getattr(request, "xtc_threshold", None),
+    )
+    return dict(zip(server._SAMPLING_KEYS, values, strict=True))
+
+
+@pytest.mark.parametrize("force_sampling", [False, True])
+@pytest.mark.parametrize(
+    "explicit",
+    [
+        {},
+        {"temperature": 0.9},
+        {"temperature": 0.9, "top_k": 3, "max_tokens": 8},
+        {"top_p": 0.5, "min_p": 0.2, "repetition_penalty": 1.1},
+        {"presence_penalty": 0.4, "frequency_penalty": 0.6, "max_tokens": 9},
+    ],
+)
+def test_ewp_sampling_equals_the_chat_route_for_the_same_settings(
+    monkeypatch, explicit, force_sampling
+):
+    monkeypatch.setattr(server._server_state, "engine_pool", None)
+    use_settings(monkeypatch, **SETTINGS, force_sampling=force_sampling)
+    resolved = server.ewp_sampling(MODEL, explicit)
+    expected = route_sampling(explicit)
+    assert list(resolved) == list(expected)
+    for key in expected:
+        assert (key, resolved[key]) == (key, expected[key])
