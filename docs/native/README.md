@@ -113,7 +113,7 @@ repository root:
 | `unit/engine` (tiny random weights and mlx-lm outputs) | `python tests/conformance/extract/engine_oracle.py --out tests/conformance/goldens/unit/engine` | `tests/conformance/test_extract_engine_oracle.py` |
 | `http/*.jsonl` | `python -m pytest -p no:cacheprovider -n 0 -q -p tests.conformance.recorder --omlx-http-record=tests/conformance/goldens/http tests/integration/test_server_endpoints.py tests/test_sse_keepalive.py tests/test_api_auth.py tests/test_server_queue_full_handler.py` | the E2 replay above |
 | `http/openapi.json` | `python -m tests.conformance.recorder > tests/conformance/goldens/http/openapi.json` | `tests/conformance/test_recorder.py` |
-| Route table `native/crates/omlx-server/src/route_table.rs` | `PYTHONPATH=apps/omlx-web python -m tests.test_front_door_routes` | `tests/test_front_door_routes.py` |
+| Route table `native/crates/omlx-server/src/route_table.rs` | `python -m tests.test_front_door_routes` | `tests/test_front_door_routes.py` |
 
 The engine goldens include two tiny `model.safetensors` files; `.gitignore` excludes `*.safetensors` and lets these
 two through. The live exchanges of E2 and the client checks are recorded at run time and never committed, because
