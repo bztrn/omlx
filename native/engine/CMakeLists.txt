@@ -22,6 +22,8 @@ if(OMLX_ENGINE_SANITIZE)
 endif()
 
 add_library(omlx_engine STATIC
+  src/batch.cpp
+  src/engine.cpp
   src/error.cpp
   src/json.cpp
   src/kv_cache.cpp
