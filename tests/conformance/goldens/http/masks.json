@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "ignore_response_headers": ["date", "server", "transfer-encoding"],
+  "mask_response_headers": ["content-length", "x-omlx-request-id"],
+  "rules": [
+    {"path": "/health", "json": ["/pid"]},
+    {"path": "/v1/models", "json": ["/data/*/created"]},
+    {
+      "path": "/admin/api/global-settings",
+      "json": [
+        "/base_path",
+        "/cache/ssd_cache_dir",
+        "/cache/ssd_cache_auto_size_bytes",
+        "/model/model_dir",
+        "/model/model_dirs/*",
+        "/model/effective_model_dirs/*",
+        "/system/available_memory_bytes",
+        "/system/memory_guard_preview/*/ceiling_bytes",
+        "/system/memory_guard_preview/*/dynamic_bytes",
+        "/system/memory_guard_preview/*/free_bytes"
+      ]
+    },
+    {
+      "path": "/v1/chat/completions",
+      "json": [
+        "/id",
+        "/created",
+        "/usage/generation_tokens_per_second",
+        "/usage/prompt_tokens_per_second",
+        "/choices/*/message/tool_calls/*/id",
+        "/choices/*/delta/tool_calls/*/id"
+      ],
+      "delta": ["/choices/*/delta/content", "/choices/*/delta/reasoning_content"]
+    },
+    {
+      "path": "/v1/completions",
+      "json": [
+        "/id",
+        "/created",
+        "/usage/generation_tokens_per_second",
+        "/usage/prompt_tokens_per_second"
+      ],
+      "delta": ["/choices/*/text"]
+    },
+    {
+      "path": "/v1/messages",
+      "json": ["/id", "/message/id", "/content/*/id", "/content_block/id"],
+      "delta": ["/delta/text", "/delta/thinking", "/delta/partial_json"]
+    },
+    {"path": "/v1/rerank", "json": ["/id"]},
+    {"path": "/v1/embeddings", "json": ["/id"]},
+    {
+      "path": "/v1/responses(/.*)?",
+      "json": [
+        "/id",
+        "/created_at",
+        "/previous_response_id",
+        "/output/*/id",
+        "/output/*/call_id",
+        "/item/id",
+        "/item/call_id",
+        "/item_id",
+        "/response/id",
+        "/response/created_at",
+        "/response/previous_response_id",
+        "/response/output/*/id",
+        "/response/output/*/call_id"
+      ],
+      "delta": ["/delta"]
+    }
+  ]
+}
