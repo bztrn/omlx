@@ -19,6 +19,18 @@ from tests.conformance.native_bin import native_binary
 
 SDK_DIR = Path(__file__).resolve().parent / "sdk"
 SDK_FILES = ("package.json", "package-lock.json", "check.ts")
+NODE_MINIMUM = "22.18 (23.6 on the 23 line)"
+
+
+def strips_types(version: str) -> bool:
+    """Whether node ``version`` (``vX.Y.Z``) runs ``check.ts`` without flags.
+
+    Type stripping is on by default from node 22.18 and 23.6.
+    """
+    major, minor = (int(part) for part in version.lstrip("v").split(".")[:2])
+    if major == 23:
+        return minor >= 6
+    return (major, minor) >= (22, 18)
 
 
 @pytest.fixture(scope="module")
@@ -27,6 +39,14 @@ def sdk():
     node, npm = shutil.which("node"), shutil.which("npm")
     if node is None or npm is None:
         pytest.skip("node and npm are not installed")
+    version = subprocess.run(
+        [node, "--version"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    if not strips_types(version):
+        pytest.skip(
+            f"node {version} cannot run check.ts; its built-in TypeScript "
+            f"support needs node {NODE_MINIMUM} or newer"
+        )
     with tempfile.TemporaryDirectory(prefix="omlx-sdk-") as directory:
         for name in SDK_FILES:
             shutil.copy(SDK_DIR / name, directory)
@@ -78,3 +98,20 @@ def test_official_clients_see_the_same_answers_through_the_front_door(sdk, serve
         "messages": {"text": text, "stop_reason": "max_tokens", "usage": [6, 8]},
         "messages_stream": {"text": text, "stop_reason": "max_tokens"},
     }
+
+
+@pytest.mark.parametrize(
+    ("version", "strips"),
+    [
+        ("v20.19.0", False),
+        ("v22.5.1", False),
+        ("v22.17.9", False),
+        ("v22.18.0", True),
+        ("v22.23.5", True),
+        ("v23.5.0", False),
+        ("v23.6.0", True),
+        ("v24.0.0", True),
+    ],
+)
+def test_node_versions_that_run_check_ts(version, strips):
+    assert strips_types(version) is strips

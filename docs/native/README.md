@@ -64,7 +64,8 @@ would be too long, `omlx serve` prints a warning and runs the Python server as b
 Run everything from the repository root in the Python environment that has `mlx` and the project's dependencies;
 `make conformance` runs the Rust tests of the default crates and the Python conformance tests in one go. The tests
 that start native binaries build them with `cargo build --locked` and skip only when `cargo` is missing; the
-official-client check needs `node` and `npm` and the npm registry.
+official-client check needs `node` 22.18 or newer (23.6 or newer on the 23 line, for its built-in TypeScript
+support), `npm` and the npm registry, and skips with the reason when `node` is older.
 
 The live gates (E2 live, E3, E7, the live-process checks and the official-client check) refuse to run while an
 `omlx-server` installed by `make native` sits next to the Python interpreter, because `omlx serve` would run that
@@ -93,7 +94,7 @@ The integration checks of the whole first deliverable:
 |---|---|
 | EWP mounted only in worker mode | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_worker_app.py tests/conformance/test_integration_live.py` |
 | Every OpenAPI operation has an owner in the route table | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_routes.py tests/test_front_door_routes.py` |
-| The official `openai` and `@anthropic-ai/sdk` clients get the same answers through the front door | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_sdk.py` |
+| The official `openai` and `@anthropic-ai/sdk` clients get the same answers through the front door (needs `node` 22.18 or newer, 23.6 on the 23 line; skipped with the reason on an older `node`) | `python -m pytest -p no:cacheprovider -n 0 -q tests/conformance/test_integration_sdk.py` |
 
 ## Goldens
 
