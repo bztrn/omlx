@@ -1,5 +1,4 @@
 # Engine Spike Implementation Plan
-DRAFT - tasks being written
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -44,7 +43,7 @@ Owned paths (touch nothing else; `.superpowers/` is git-excluded scratch for thi
 
 `native/Cargo.lock`: at the base commit it already lists `omlx-engine` and `omlx-engine-sys` with their dependencies (`cmake 0.1.58`, `libc`), so cargo does not need to change it. Never `git add native/Cargo.lock`; if a cargo command rewrites it, leave it unstaged and Task 10 reports its state.
 
-Existing state at the base commit (the head of `claude/native-rewrite` when the chain starts; `7f79292` at planning time): `native/engine/` does not exist in git (only untracked empty directories may exist in a checkout). `native/crates/omlx-engine-sys` and `native/crates/omlx-engine` each hold `Cargo.toml` and a `src/lib.rs` with the SPDX line and a one-line crate doc comment. `tests/conformance/__init__.py`, `tests/conformance/extract/` (with other tracks' extractors) and `tests/conformance/goldens/unit/` exist; `tests/conformance/goldens/unit/engine/` does not. The paths of this plan do not collide with other tracks' files.
+Existing state at the base commit (the head of `claude/native-rewrite` when the chain starts; `d601931` at planning time, where a replay of this whole plan built and passed every step): `native/engine/` does not exist in git (only untracked empty directories may exist in a checkout). `native/crates/omlx-engine-sys` and `native/crates/omlx-engine` each hold `Cargo.toml` and a `src/lib.rs` with the SPDX line and a one-line crate doc comment. `tests/conformance/__init__.py`, `tests/conformance/extract/` (with other tracks' extractors) and `tests/conformance/goldens/unit/` exist; `tests/conformance/goldens/unit/engine/` does not. The paths of this plan do not collide with other tracks' files.
 
 Commit trailer for every commit in this plan (append after a blank line):
 
@@ -3944,3 +3943,1920 @@ git commit -m "feat(engine): in-memory cache extract and restore
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
 ```
+
+### Task 7: omlx-engine-sys
+
+**Model:** sonnet
+**Chain:** engine
+**Depends on:** 6
+
+**Files:**
+- Modify: `native/crates/omlx-engine-sys/Cargo.toml` (add `links`)
+- Create: `native/crates/omlx-engine-sys/build.rs`
+- Modify: `native/crates/omlx-engine-sys/src/lib.rs` (replace the stub)
+- Test: `native/crates/omlx-engine-sys/tests/abi.rs`
+
+**Interfaces:**
+- Consumes: `native/engine` (Tasks 2 to 6): the CMake option `OMLX_ENGINE_BUILD_TESTS`, the installed `lib/libomlx_engine.a` and `lib/mlx_library_dir.txt`, every declaration of `omlx_engine.h`.
+- Produces (used by Tasks 8 and 9):
+  - `build.rs` builds `native/engine` with the `cmake` crate (tests off), links `static=omlx_engine`, `dylib=mlx` and the C++ runtime (`stdc++`, or `c++` on macOS), sets an rpath to the `libmlx` directory for this crate's test binaries, and exports that directory to dependents as `DEP_OMLX_ENGINE_MLX_LIB_DIR` (through `links = "omlx_engine"` and `cargo:mlx_lib_dir=`). MLX is found by CMake through `MLX_ROOT` or `CMAKE_PREFIX_PATH`; both are `rerun-if-env-changed`.
+  - `omlx_engine_sys::*`: `OMLX_ENGINE_ABI_VERSION`, `omlx_status` (`i32`) and the status constants, `OMLX_FINISH_*`, `OMLX_DTYPE_*` (`u32`), `OMLX_MAX_DIMS` (`usize`), `OMLX_CACHE_END` (`u32::MAX`), opaque `omlx_engine`, `omlx_seq`, `omlx_payload`, `#[repr(C)]` `Copy` structs `omlx_rt_config`, `omlx_memory_stats`, `omlx_load_params`, `omlx_engine_info`, `omlx_seq_params`, `omlx_prefill_result`, `omlx_token_event`, `omlx_tensor_view`, `omlx_cache_block` with the header's field names, and every function of the header in an `unsafe extern "C"` block.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `native/crates/omlx-engine-sys/tests/abi.rs`. The layout test pins LP64 sizes and offsets of every struct, so a field added on one side only fails here:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Checks that the declarations agree with the linked C library.
+
+use std::ffi::{CStr, CString};
+use std::mem::{offset_of, size_of};
+use std::ptr;
+use std::thread;
+
+use omlx_engine_sys as sys;
+
+const MODEL_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../tests/conformance/goldens/unit/engine/model"
+);
+
+fn last_error() -> String {
+    unsafe { CStr::from_ptr(sys::omlx_last_error()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn load() -> *mut sys::omlx_engine {
+    let model_dir = CString::new(MODEL_DIR).unwrap();
+    let params = sys::omlx_load_params {
+        struct_size: size_of::<sys::omlx_load_params>() as u32,
+        reserved: 0,
+        model_dir: model_dir.as_ptr(),
+    };
+    let mut engine = ptr::null_mut();
+    let status = unsafe { sys::omlx_engine_load(&params, &mut engine) };
+    assert_eq!(status, sys::OMLX_OK, "{}", last_error());
+    engine
+}
+
+fn empty_info() -> sys::omlx_engine_info {
+    sys::omlx_engine_info {
+        struct_size: size_of::<sys::omlx_engine_info>() as u32,
+        vocab_size: 0,
+        num_layers: 0,
+        hidden_size: 0,
+        num_kv_heads: 0,
+        head_dim: 0,
+        kv_dtype: 0,
+        reserved: 0,
+        kv_bytes_per_token: 0,
+    }
+}
+
+#[test]
+fn abi_version_matches_the_header() {
+    assert_eq!(
+        unsafe { sys::omlx_abi_version() },
+        sys::OMLX_ENGINE_ABI_VERSION
+    );
+    assert_eq!(sys::OMLX_ENGINE_ABI_VERSION, 0);
+}
+
+#[test]
+fn struct_layouts_match_the_lp64_c_layout() {
+    assert_eq!(size_of::<sys::omlx_rt_config>(), 24);
+    assert_eq!(size_of::<sys::omlx_memory_stats>(), 32);
+    assert_eq!(size_of::<sys::omlx_load_params>(), 16);
+    assert_eq!(size_of::<sys::omlx_engine_info>(), 40);
+    assert_eq!(size_of::<sys::omlx_seq_params>(), 40);
+    assert_eq!(size_of::<sys::omlx_prefill_result>(), 8);
+    assert_eq!(size_of::<sys::omlx_token_event>(), 32);
+    assert_eq!(size_of::<sys::omlx_tensor_view>(), 104);
+    assert_eq!(size_of::<sys::omlx_cache_block>(), 24);
+    assert_eq!(offset_of!(sys::omlx_engine_info, kv_bytes_per_token), 32);
+    assert_eq!(offset_of!(sys::omlx_seq_params, stop_tokens), 24);
+    assert_eq!(offset_of!(sys::omlx_token_event, logprobs), 24);
+    assert_eq!(offset_of!(sys::omlx_tensor_view, data), 80);
+    assert_eq!(offset_of!(sys::omlx_tensor_view, name), 96);
+}
+
+#[test]
+fn a_struct_size_that_is_too_small_is_invalid() {
+    let mut stats = sys::omlx_memory_stats {
+        struct_size: 8,
+        reserved: 0,
+        active_bytes: 0,
+        cache_bytes: 0,
+        peak_bytes: 0,
+    };
+    assert_eq!(
+        unsafe { sys::omlx_rt_memory(&mut stats) },
+        sys::OMLX_E_INVALID
+    );
+    assert_eq!(
+        last_error(),
+        "omlx_memory_stats has a struct_size that is too small"
+    );
+}
+
+#[test]
+fn load_describe_and_free_round_trip() {
+    let engine = load();
+    let mut info = empty_info();
+    assert_eq!(
+        unsafe { sys::omlx_engine_describe(engine, &mut info) },
+        sys::OMLX_OK
+    );
+    assert_eq!(
+        (
+            info.vocab_size,
+            info.num_layers,
+            info.hidden_size,
+            info.num_kv_heads,
+            info.head_dim
+        ),
+        (64, 2, 32, 2, 8)
+    );
+    assert_eq!(info.kv_dtype, sys::OMLX_DTYPE_FLOAT32);
+    assert_eq!(info.kv_bytes_per_token, 256);
+    assert_eq!(last_error(), "");
+    assert_eq!(unsafe { sys::omlx_engine_free(engine) }, sys::OMLX_OK);
+}
+
+#[test]
+fn a_call_from_a_foreign_thread_is_wrong_thread() {
+    let engine = load();
+    let address = engine as usize;
+    let foreign = thread::spawn(move || {
+        let engine = address as *mut sys::omlx_engine;
+        let mut info = empty_info();
+        let describe = unsafe { sys::omlx_engine_describe(engine, &mut info) };
+        let message = last_error();
+        let free = unsafe { sys::omlx_engine_free(engine) };
+        (describe, message, free)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        foreign,
+        (
+            sys::OMLX_E_WRONG_THREAD,
+            "called from a thread that is not the engine thread".to_owned(),
+            sys::OMLX_E_WRONG_THREAD
+        )
+    );
+    assert_eq!(unsafe { sys::omlx_engine_free(engine) }, sys::OMLX_OK);
+}
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `cd native && export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && CARGO_BUILD_JOBS=2 cargo test -p omlx-engine-sys`
+Expected: FAIL to compile, `error[E0425]: cannot find function 'omlx_abi_version' in crate 'sys'` and `error[E0422]: cannot find struct, variant or union type 'omlx_engine_info' in crate 'sys'` among 41 errors.
+
+- [ ] **Step 3: Write the manifest and the build script**
+
+Replace `native/crates/omlx-engine-sys/Cargo.toml` with:
+
+```toml
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "omlx-engine-sys"
+description = "Raw bindings to omlx_engine.h."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+links = "omlx_engine"
+
+[dependencies]
+libc.workspace = true
+
+[build-dependencies]
+cmake.workspace = true
+```
+
+Create `native/crates/omlx-engine-sys/build.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Builds `native/engine` with CMake and links it together with MLX.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let engine_dir = manifest_dir.join("../../engine");
+    for path in ["CMakeLists.txt", "include", "src"] {
+        println!("cargo:rerun-if-changed={}", engine_dir.join(path).display());
+    }
+    println!("cargo:rerun-if-env-changed=MLX_ROOT");
+    println!("cargo:rerun-if-env-changed=CMAKE_PREFIX_PATH");
+
+    let install_dir = cmake::Config::new(&engine_dir)
+        .define("OMLX_ENGINE_BUILD_TESTS", "OFF")
+        .build();
+    let lib_dir = install_dir.join("lib");
+    let mlx_lib_dir = fs::read_to_string(lib_dir.join("mlx_library_dir.txt"))
+        .expect("the engine build records where libmlx lives");
+    let mlx_lib_dir = mlx_lib_dir.trim();
+
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=static=omlx_engine");
+    println!("cargo:rustc-link-search=native={mlx_lib_dir}");
+    println!("cargo:rustc-link-lib=dylib=mlx");
+    let cxx_runtime = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        "c++"
+    } else {
+        "stdc++"
+    };
+    println!("cargo:rustc-link-lib=dylib={cxx_runtime}");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{mlx_lib_dir}");
+    println!("cargo:mlx_lib_dir={mlx_lib_dir}");
+}
+```
+
+- [ ] **Step 4: Write the declarations**
+
+Replace `native/crates/omlx-engine-sys/src/lib.rs` with:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Raw bindings to omlx_engine.h.
+//!
+//! The declarations mirror `native/engine/include/omlx_engine.h` field for
+//! field. The build script exports the directory of `libmlx` to dependent
+//! build scripts as `DEP_OMLX_ENGINE_MLX_LIB_DIR`.
+
+#![allow(non_camel_case_types)]
+
+use libc::{c_char, c_void, size_t};
+
+pub const OMLX_ENGINE_ABI_VERSION: u32 = 0;
+
+pub type omlx_status = i32;
+pub const OMLX_OK: omlx_status = 0;
+pub const OMLX_UNSUPPORTED: omlx_status = 1;
+pub const OMLX_E_OOM: omlx_status = 2;
+pub const OMLX_E_CACHE_CORRUPT: omlx_status = 3;
+pub const OMLX_E_OVERFLOW: omlx_status = 4;
+pub const OMLX_E_INVALID: omlx_status = 5;
+pub const OMLX_E_WRONG_THREAD: omlx_status = 6;
+pub const OMLX_E_INTERNAL: omlx_status = -1;
+
+pub const OMLX_FINISH_NONE: u32 = 0;
+pub const OMLX_FINISH_STOP: u32 = 1;
+pub const OMLX_FINISH_LENGTH: u32 = 2;
+
+pub const OMLX_DTYPE_FLOAT16: u32 = 1;
+pub const OMLX_DTYPE_BFLOAT16: u32 = 2;
+pub const OMLX_DTYPE_FLOAT32: u32 = 3;
+
+pub const OMLX_MAX_DIMS: usize = 8;
+pub const OMLX_CACHE_END: u32 = u32::MAX;
+
+#[repr(C)]
+pub struct omlx_engine {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct omlx_seq {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct omlx_payload {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_rt_config {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub memory_limit_bytes: u64,
+    pub cache_limit_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_memory_stats {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub active_bytes: u64,
+    pub cache_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_load_params {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub model_dir: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_engine_info {
+    pub struct_size: u32,
+    pub vocab_size: u32,
+    pub num_layers: u32,
+    pub hidden_size: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub kv_dtype: u32,
+    pub reserved: u32,
+    pub kv_bytes_per_token: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_seq_params {
+    pub struct_size: u32,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub reserved: u32,
+    pub seed: u64,
+    pub stop_tokens: *const u32,
+    pub n_stop_tokens: size_t,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_prefill_result {
+    pub struct_size: u32,
+    pub cache_tokens: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_token_event {
+    pub struct_size: u32,
+    pub token: u32,
+    pub uid: u64,
+    pub finish: u32,
+    pub cache_tokens: u32,
+    pub logprobs: *const f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_tensor_view {
+    pub struct_size: u32,
+    pub dtype: u32,
+    pub ndim: u32,
+    pub reserved: u32,
+    pub shape: [u64; OMLX_MAX_DIMS],
+    pub data: *const c_void,
+    pub nbytes: size_t,
+    pub name: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct omlx_cache_block {
+    pub struct_size: u32,
+    pub reserved: u32,
+    pub views: *const omlx_tensor_view,
+    pub n_views: size_t,
+}
+
+unsafe extern "C" {
+    pub fn omlx_abi_version() -> u32;
+    pub fn omlx_last_error() -> *const c_char;
+    pub fn omlx_rt_init(cfg: *const omlx_rt_config) -> omlx_status;
+    pub fn omlx_rt_memory(out: *mut omlx_memory_stats) -> omlx_status;
+
+    pub fn omlx_engine_load(
+        params: *const omlx_load_params,
+        out: *mut *mut omlx_engine,
+    ) -> omlx_status;
+    pub fn omlx_engine_describe(
+        engine: *const omlx_engine,
+        out: *mut omlx_engine_info,
+    ) -> omlx_status;
+    pub fn omlx_engine_free(engine: *mut omlx_engine) -> omlx_status;
+
+    pub fn omlx_seq_new(
+        engine: *mut omlx_engine,
+        params: *const omlx_seq_params,
+        out: *mut *mut omlx_seq,
+    ) -> omlx_status;
+    pub fn omlx_seq_free(seq: *mut omlx_seq) -> omlx_status;
+
+    pub fn omlx_prefill(
+        seq: *mut omlx_seq,
+        tokens: *const u32,
+        n_tokens: size_t,
+        out: *mut omlx_prefill_result,
+    ) -> omlx_status;
+    pub fn omlx_batch_insert(
+        engine: *mut omlx_engine,
+        seq: *mut omlx_seq,
+        last_token: u32,
+        uid_out: *mut u64,
+    ) -> omlx_status;
+    pub fn omlx_decode_step(
+        engine: *mut omlx_engine,
+        out: *mut omlx_token_event,
+        cap: size_t,
+        n_out: *mut size_t,
+    ) -> omlx_status;
+    pub fn omlx_batch_remove(
+        engine: *mut omlx_engine,
+        uid: u64,
+        detached_out: *mut *mut omlx_seq,
+    ) -> omlx_status;
+
+    pub fn omlx_cache_extract(
+        seq: *mut omlx_seq,
+        tok_begin: u32,
+        tok_end: u32,
+        out: *mut *mut omlx_payload,
+    ) -> omlx_status;
+    pub fn omlx_payload_views(
+        payload: *const omlx_payload,
+        views: *mut *const omlx_tensor_view,
+        n_views: *mut size_t,
+    ) -> omlx_status;
+    pub fn omlx_payload_release(payload: *mut omlx_payload);
+    pub fn omlx_cache_restore(
+        seq: *mut omlx_seq,
+        blocks: *const omlx_cache_block,
+        n_blocks: size_t,
+    ) -> omlx_status;
+}
+```
+
+- [ ] **Step 5: Run the tests and the linters**
+
+Run: `cd native && export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && CARGO_BUILD_JOBS=2 cargo test -p omlx-engine-sys && cargo fmt -p omlx-engine-sys --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-engine-sys --all-targets -- -D warnings`
+Expected: `tests/abi.rs` reports `test result: ok. 5 passed`; no fmt output; clippy `Finished` with no warnings. `git status --short native/Cargo.lock` prints nothing.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add native/crates/omlx-engine-sys
+git commit -m "feat(omlx-engine-sys): raw bindings and CMake build of the native engine
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 8: omlx-engine safe wrapper
+
+**Model:** sonnet
+**Chain:** engine
+**Depends on:** 7
+
+**Files:**
+- Create: `native/crates/omlx-engine/build.rs`
+- Modify: `native/crates/omlx-engine/src/lib.rs` (replace the stub)
+- Create: `native/crates/omlx-engine/src/engine.rs`, `native/crates/omlx-engine/src/payload.rs`
+- Test: `native/crates/omlx-engine/tests/common/mod.rs`, `native/crates/omlx-engine/tests/engine.rs`
+
+**Interfaces:**
+- Consumes (Task 7): `omlx_engine_sys` constants, structs and functions; the build-script metadata `DEP_OMLX_ENGINE_MLX_LIB_DIR`. Task 1 goldens `model/`, `greedy.jsonl`, `sampled.jsonl`, `batch.jsonl`. The manifest `native/crates/omlx-engine/Cargo.toml` stays as it is at the base commit (deps `omlx-engine-sys`, `serde`, `serde_json`, `thiserror`; dev-dep `tempfile`).
+- Produces (used by Task 9 and by later tracks):
+  - `pub enum Error { Unsupported(String), OutOfMemory(String), CacheCorrupt(String), Overflow(String), Invalid(String), WrongThread(String), Internal(String) }` (`thiserror`, `Clone + PartialEq + Eq + Send`), carrying the `omlx_last_error` message; `pub(crate) fn check(sys::omlx_status) -> Result<(), Error>`; `pub(crate) fn struct_size<T>() -> u32`.
+  - `pub fn abi_version() -> u32`; `pub struct RuntimeConfig { pub memory_limit_bytes: u64, pub cache_limit_bytes: u64 }` (`Default`); `pub fn init_runtime(RuntimeConfig) -> Result<(), Error>`; `pub struct MemoryStats { pub active_bytes, pub cache_bytes, pub peak_bytes: u64 }`; `pub fn memory_stats() -> Result<MemoryStats, Error>`.
+  - `pub enum Dtype { Float16, BFloat16, Float32 }` in `src/payload.rs` with `pub(crate) fn from_code(u32) -> Option<Dtype>` (Task 9 adds `code()`, `Payload` and `TensorView` to this file).
+  - `pub struct EngineInfo { vocab_size, num_layers, hidden_size, num_kv_heads, head_dim: u32, kv_dtype: Dtype, kv_bytes_per_token: u64 }`; `pub struct SeqParams { pub max_tokens: u32, pub temperature: f32, pub seed: u64, pub stop_tokens: Vec<u32> }`; `pub enum Finish { Stop, Length }`; `pub struct TokenEvent<'a> { pub uid: u64, pub token: u32, pub finish: Option<Finish>, pub cache_tokens: u32, pub logprobs: &'a [f32] }`.
+  - `pub struct Engine` (`!Send`, owns an `Rc<Handle>` that frees the C engine when the last owner drops): `load(&Path) -> Result<Engine, Error>`, `info(&self) -> EngineInfo`, `batch_len(&self) -> usize`, `new_sequence(&self, &SeqParams) -> Result<Sequence, Error>`, `insert(&mut self, Sequence, last_token: u32) -> Result<u64, Error>` (the engine owns the sequence while it decodes; on failure the sequence is dropped), `decode_step(&mut self) -> Result<Vec<TokenEvent<'_>>, Error>`, `remove(&mut self, uid: u64) -> Result<Sequence, Error>` (hands back a decoding or finished row; `Error::Invalid("uid is not held by this engine")` otherwise). Dropping the engine detaches decoding rows first.
+  - `pub struct Sequence` (`!Send`, holds a clone of the engine's `Rc<Handle>`; its fields are `raw: NonNull<sys::omlx_seq>` and `_engine: Rc<Handle>`): `prefill(&mut self, &[u32]) -> Result<u32, Error>`.
+  - Test helpers in `tests/common/mod.rs`: `golden(&str) -> PathBuf`, `records(&str) -> Vec<Value>`, `tokens(&Value) -> Vec<u32>`, `greedy(u32) -> SeqParams`, `start(&mut Engine, Sequence, &[u32]) -> u64`, `step_one(&mut Engine) -> (u64, u32, Option<Finish>, u32)`.
+
+- [ ] **Step 1: Write the failing tests**
+
+Create `native/crates/omlx-engine/tests/common/mod.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Golden access and decode helpers shared by the integration tests.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use omlx_engine::{Engine, Finish, SeqParams, Sequence};
+use serde_json::Value;
+
+const GOLDENS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../tests/conformance/goldens/unit/engine"
+);
+
+pub fn golden(name: &str) -> PathBuf {
+    Path::new(GOLDENS).join(name)
+}
+
+pub fn records(name: &str) -> Vec<Value> {
+    fs::read_to_string(golden(name))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+pub fn tokens(value: &Value) -> Vec<u32> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|token| u32::try_from(token.as_u64().unwrap()).unwrap())
+        .collect()
+}
+
+pub fn greedy(max_tokens: u32) -> SeqParams {
+    SeqParams {
+        max_tokens,
+        temperature: 0.0,
+        seed: 0,
+        stop_tokens: Vec::new(),
+    }
+}
+
+/// Prefills all but the last prompt token and inserts the sequence with the last one.
+pub fn start(engine: &mut Engine, mut sequence: Sequence, prompt: &[u32]) -> u64 {
+    let (last, head) = prompt.split_last().unwrap();
+    if !head.is_empty() {
+        assert_eq!(sequence.prefill(head).unwrap() as usize, head.len());
+    }
+    engine.insert(sequence, *last).unwrap()
+}
+
+/// One step of a batch that holds a single row.
+pub fn step_one(engine: &mut Engine) -> (u64, u32, Option<Finish>, u32) {
+    let events = engine.decode_step().unwrap();
+    assert_eq!(events.len(), 1);
+    (
+        events[0].uid,
+        events[0].token,
+        events[0].finish,
+        events[0].cache_tokens,
+    )
+}
+```
+
+Create `native/crates/omlx-engine/tests/engine.rs`. `two_engine_threads_decode_at_the_same_time` covers Review Focus item 4 and `dropping_the_engine_releases_rows_that_are_still_decoding` item 5:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Replays the mlx-lm goldens through the safe wrapper.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::thread;
+
+use common::{golden, greedy, records, start, step_one, tokens};
+use omlx_engine::{Dtype, Engine, EngineInfo, Error, Finish, RuntimeConfig, SeqParams};
+use serde_json::Value;
+
+fn finish_of(value: &Value) -> Option<Finish> {
+    match value.as_str() {
+        None => None,
+        Some("stop") => Some(Finish::Stop),
+        Some("length") => Some(Finish::Length),
+        Some(other) => panic!("unknown finish reason {other}"),
+    }
+}
+
+#[test]
+fn describes_the_loaded_model() {
+    let engine = Engine::load(&golden("model")).unwrap();
+    assert_eq!(
+        engine.info(),
+        EngineInfo {
+            vocab_size: 64,
+            num_layers: 2,
+            hidden_size: 32,
+            num_kv_heads: 2,
+            head_dim: 8,
+            kv_dtype: Dtype::Float32,
+            kv_bytes_per_token: 256,
+        }
+    );
+    assert_eq!(omlx_engine::abi_version(), 0);
+    omlx_engine::init_runtime(RuntimeConfig::default()).unwrap();
+    assert!(omlx_engine::memory_stats().unwrap().active_bytes >= 82560);
+}
+
+#[test]
+fn greedy_tokens_and_logprobs_match_mlx_lm() {
+    let golden_record = &records("greedy.jsonl")[0];
+    let prompt = tokens(&golden_record["prompt"]);
+    let want = tokens(&golden_record["tokens"]);
+    let want_logprobs = golden_record["logprobs"].as_array().unwrap();
+    assert_eq!(want.len(), 80);
+    assert_eq!(want_logprobs.len(), 4);
+
+    let mut engine = Engine::load(&golden("model")).unwrap();
+    let sequence = engine.new_sequence(&greedy(80)).unwrap();
+    let uid = start(&mut engine, sequence, &prompt);
+    assert_eq!(engine.batch_len(), 1);
+    for (i, want_token) in want.iter().enumerate() {
+        let events = engine.decode_step().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uid, uid);
+        assert_eq!(events[0].token, *want_token);
+        assert_eq!(events[0].cache_tokens as usize, prompt.len() + i + 1);
+        let last = i + 1 == want.len();
+        assert_eq!(events[0].finish, last.then_some(Finish::Length));
+        assert_eq!(events[0].logprobs.len(), 64);
+        if let Some(expected) = want_logprobs.get(i) {
+            for (got, expected) in events[0].logprobs.iter().zip(expected.as_array().unwrap()) {
+                assert!((f64::from(*got) - expected.as_f64().unwrap()).abs() < 1e-4);
+            }
+        }
+    }
+    assert_eq!(engine.batch_len(), 0);
+    assert!(engine.decode_step().unwrap().is_empty());
+    drop(engine.remove(uid).unwrap());
+    assert_eq!(
+        engine.remove(uid).err(),
+        Some(Error::Invalid("uid is not held by this engine".to_owned()))
+    );
+}
+
+#[test]
+fn staggered_batch_matches_batch_generator() {
+    let mut engine = Engine::load(&golden("model")).unwrap();
+    let mut prompts = BTreeMap::new();
+    let mut waiting = BTreeMap::new();
+    let mut calls = 0;
+    let mut steps_with_events = 0;
+    let mut widest = 0;
+
+    for record in records("batch.jsonl") {
+        if record["record"] == "sequence" {
+            let uid = record["uid"].as_u64().unwrap();
+            let params = SeqParams {
+                stop_tokens: tokens(&record["stop_tokens"]),
+                ..greedy(u32::try_from(record["max_tokens"].as_u64().unwrap()).unwrap())
+            };
+            prompts.insert(uid, tokens(&record["prompt"]));
+            waiting.insert(uid, engine.new_sequence(&params).unwrap());
+            continue;
+        }
+        for uid in tokens(&record["remove"]) {
+            drop(engine.remove(u64::from(uid)).unwrap());
+        }
+        let got: Vec<(u64, u32, Option<Finish>)> = engine
+            .decode_step()
+            .unwrap()
+            .iter()
+            .map(|event| (event.uid, event.token, event.finish))
+            .collect();
+        let want: Vec<(u64, u32, Option<Finish>)> = record["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                (
+                    event["uid"].as_u64().unwrap(),
+                    u32::try_from(event["token"].as_u64().unwrap()).unwrap(),
+                    finish_of(&event["finish"]),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "call {}", record["call"]);
+        for uid in tokens(&record["insert"]) {
+            let uid = u64::from(uid);
+            let sequence = waiting.remove(&uid).unwrap();
+            assert_eq!(start(&mut engine, sequence, &prompts[&uid]), uid);
+        }
+        calls += 1;
+        steps_with_events += usize::from(!got.is_empty());
+        widest = widest.max(got.len());
+    }
+    assert_eq!((calls, steps_with_events, widest), (84, 80, 3));
+    assert!(waiting.is_empty());
+}
+
+#[test]
+fn seeded_temperature_sampling_matches_the_reference_key_chain() {
+    let golden_record = &records("sampled.jsonl")[0];
+    let prompt = tokens(&golden_record["prompt"]);
+    let want = tokens(&golden_record["tokens"]);
+    assert_eq!(want.len(), 40);
+    let params = SeqParams {
+        temperature: golden_record["temperature"].as_f64().unwrap() as f32,
+        seed: golden_record["seed"].as_u64().unwrap(),
+        ..greedy(40)
+    };
+
+    let mut engine = Engine::load(&golden("model")).unwrap();
+    for _run in 0..2 {
+        let sequence = engine.new_sequence(&params).unwrap();
+        start(&mut engine, sequence, &prompt);
+        let got: Vec<u32> = (0..want.len()).map(|_| step_one(&mut engine).1).collect();
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn engine_errors_carry_the_status_and_the_message() {
+    let missing = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        Engine::load(missing.path()),
+        Err(Error::Invalid(_))
+    ));
+
+    let unsupported = tempfile::tempdir().unwrap();
+    let config = fs::read_to_string(golden("model/config.json")).unwrap();
+    fs::write(
+        unsupported.path().join("config.json"),
+        config.replace("\"llama\"", "\"qwen3\""),
+    )
+    .unwrap();
+    assert_eq!(
+        Engine::load(unsupported.path()).err(),
+        Some(Error::Unsupported(
+            "model_type qwen3 is not supported".to_owned()
+        ))
+    );
+
+    let mut engine = Engine::load(&golden("model")).unwrap();
+    assert_eq!(
+        engine.new_sequence(&greedy(0)).err(),
+        Some(Error::Invalid(
+            "max_tokens must be greater than 0".to_owned()
+        ))
+    );
+    let mut sequence = engine.new_sequence(&greedy(4)).unwrap();
+    assert_eq!(
+        sequence.prefill(&[1, 64]).err(),
+        Some(Error::Invalid("token is out of range".to_owned()))
+    );
+    assert_eq!(
+        engine.insert(sequence, 64).err(),
+        Some(Error::Invalid("token is out of range".to_owned()))
+    );
+    assert_eq!(engine.batch_len(), 0);
+}
+
+#[test]
+fn a_sequence_of_another_engine_is_rejected() {
+    let mut first = Engine::load(&golden("model")).unwrap();
+    let second = Engine::load(&golden("model")).unwrap();
+    let foreign = second.new_sequence(&greedy(4)).unwrap();
+    assert_eq!(
+        first.insert(foreign, 1).err(),
+        Some(Error::Invalid(
+            "sequence belongs to another engine".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn dropping_the_engine_releases_rows_that_are_still_decoding() {
+    let mut engine = Engine::load(&golden("model")).unwrap();
+    let kept = engine.new_sequence(&greedy(8)).unwrap();
+    for prompt in [[1u32, 2, 3], [4, 5, 6]] {
+        let sequence = engine.new_sequence(&greedy(8)).unwrap();
+        start(&mut engine, sequence, &prompt);
+    }
+    assert_eq!(engine.decode_step().unwrap().len(), 2);
+    drop(engine);
+
+    let mut kept = kept;
+    assert_eq!(kept.prefill(&[7, 8]).unwrap(), 2);
+}
+
+#[test]
+fn two_engine_threads_decode_at_the_same_time() {
+    let golden_record = &records("greedy.jsonl")[0];
+    let prompt = tokens(&golden_record["prompt"]);
+    let want = tokens(&golden_record["tokens"]);
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let prompt = prompt.clone();
+            thread::spawn(move || {
+                let mut engine = Engine::load(&golden("model")).unwrap();
+                let sequence = engine.new_sequence(&greedy(80)).unwrap();
+                start(&mut engine, sequence, &prompt);
+                (0..80)
+                    .map(|_| step_one(&mut engine).1)
+                    .collect::<Vec<u32>>()
+            })
+        })
+        .collect();
+    for worker in workers {
+        assert_eq!(worker.join().unwrap(), want);
+    }
+}
+```
+
+- [ ] **Step 2: Run them to verify they fail**
+
+Run: `cd native && export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && CARGO_BUILD_JOBS=2 cargo test -p omlx-engine`
+Expected: FAIL to compile, `error[E0432]: unresolved imports 'omlx_engine::Dtype', 'omlx_engine::Engine', ...` and `error[E0425]: cannot find function 'abi_version' in crate 'omlx_engine'`.
+
+- [ ] **Step 3: Write the build script**
+
+Create `native/crates/omlx-engine/build.rs` (the test binaries of this crate need the rpath to `libmlx` too; `rustc-link-arg` from the sys crate only reaches that crate's own binaries):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Points the test binaries of this crate at the directory that holds `libmlx`.
+
+use std::env;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let mlx_lib_dir = env::var("DEP_OMLX_ENGINE_MLX_LIB_DIR")
+        .expect("omlx-engine-sys exports the libmlx directory");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{mlx_lib_dir}");
+}
+```
+
+- [ ] **Step 4: Write the crate root and the dtype**
+
+Replace `native/crates/omlx-engine/src/lib.rs` with the following. The two `const _` blocks are compile-time checks: the first stops compiling if `Engine` or `Sequence` ever becomes `Send`, the second if `Error` stops being `Send`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Safe wrapper over the native MLX engine.
+//!
+//! An [`Engine`] and its [`Sequence`]s belong to the thread that loaded the
+//! engine. Both are `!Send`, so safe code cannot make the call that the C
+//! library answers with `OMLX_E_WRONG_THREAD`.
+
+mod engine;
+mod payload;
+
+use std::ffi::CStr;
+
+use omlx_engine_sys as sys;
+
+pub use engine::{Engine, EngineInfo, Finish, SeqParams, Sequence, TokenEvent};
+pub use payload::Dtype;
+
+/// A failed engine call: the status of `omlx_engine.h` with the message of `omlx_last_error`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("out of memory: {0}")]
+    OutOfMemory(String),
+    #[error("cache corrupt: {0}")]
+    CacheCorrupt(String),
+    #[error("overflow: {0}")]
+    Overflow(String),
+    #[error("invalid: {0}")]
+    Invalid(String),
+    #[error("wrong thread: {0}")]
+    WrongThread(String),
+    #[error("internal: {0}")]
+    Internal(String),
+}
+
+/// Limits for the MLX allocator. A zero keeps the current limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    pub memory_limit_bytes: u64,
+    pub cache_limit_bytes: u64,
+}
+
+/// Allocator counters of the MLX runtime in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub active_bytes: u64,
+    pub cache_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+/// ABI version of the linked engine library.
+pub fn abi_version() -> u32 {
+    // SAFETY: the function takes no arguments and reads a constant.
+    unsafe { sys::omlx_abi_version() }
+}
+
+/// Applies allocator limits to the MLX runtime.
+pub fn init_runtime(config: RuntimeConfig) -> Result<(), Error> {
+    let raw = sys::omlx_rt_config {
+        struct_size: struct_size::<sys::omlx_rt_config>(),
+        reserved: 0,
+        memory_limit_bytes: config.memory_limit_bytes,
+        cache_limit_bytes: config.cache_limit_bytes,
+    };
+    // SAFETY: raw is a valid omlx_rt_config for the duration of the call.
+    check(unsafe { sys::omlx_rt_init(&raw) })
+}
+
+/// Reads the allocator counters of the MLX runtime.
+pub fn memory_stats() -> Result<MemoryStats, Error> {
+    let mut raw = sys::omlx_memory_stats {
+        struct_size: struct_size::<sys::omlx_memory_stats>(),
+        reserved: 0,
+        active_bytes: 0,
+        cache_bytes: 0,
+        peak_bytes: 0,
+    };
+    // SAFETY: raw is a valid omlx_memory_stats that the call fills in.
+    check(unsafe { sys::omlx_rt_memory(&mut raw) })?;
+    Ok(MemoryStats {
+        active_bytes: raw.active_bytes,
+        cache_bytes: raw.cache_bytes,
+        peak_bytes: raw.peak_bytes,
+    })
+}
+
+pub(crate) fn struct_size<T>() -> u32 {
+    size_of::<T>() as u32
+}
+
+pub(crate) fn check(status: sys::omlx_status) -> Result<(), Error> {
+    if status == sys::OMLX_OK {
+        return Ok(());
+    }
+    // SAFETY: omlx_last_error returns a NUL-terminated string that this thread owns
+    // until its next engine call.
+    let message = unsafe { CStr::from_ptr(sys::omlx_last_error()) }
+        .to_string_lossy()
+        .into_owned();
+    Err(match status {
+        sys::OMLX_UNSUPPORTED => Error::Unsupported(message),
+        sys::OMLX_E_OOM => Error::OutOfMemory(message),
+        sys::OMLX_E_CACHE_CORRUPT => Error::CacheCorrupt(message),
+        sys::OMLX_E_OVERFLOW => Error::Overflow(message),
+        sys::OMLX_E_INVALID => Error::Invalid(message),
+        sys::OMLX_E_WRONG_THREAD => Error::WrongThread(message),
+        _ => Error::Internal(message),
+    })
+}
+
+trait AmbiguousIfSend<A> {
+    fn probe() {}
+}
+impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+// Fails to compile if a handle becomes Send: the probe would then have two candidates.
+const _: fn() = || {
+    let _ = <Engine as AmbiguousIfSend<_>>::probe;
+    let _ = <Sequence as AmbiguousIfSend<_>>::probe;
+};
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Error>();
+};
+```
+
+Create `native/crates/omlx-engine/src/payload.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+use omlx_engine_sys as sys;
+
+/// Element type of a cache tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dtype {
+    Float16,
+    BFloat16,
+    Float32,
+}
+
+impl Dtype {
+    pub(crate) fn from_code(code: u32) -> Option<Dtype> {
+        match code {
+            sys::OMLX_DTYPE_FLOAT16 => Some(Dtype::Float16),
+            sys::OMLX_DTYPE_BFLOAT16 => Some(Dtype::BFloat16),
+            sys::OMLX_DTYPE_FLOAT32 => Some(Dtype::Float32),
+            _ => None,
+        }
+    }
+}
+```
+
+- [ ] **Step 5: Write the engine and sequence handles**
+
+Create `native/crates/omlx-engine/src/engine.rs`. `decode_step` sizes the event buffer from the rows still decoding, and the returned `logprobs` slices borrow `&mut self`, so they cannot outlive the next call that changes the engine:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ffi::CString;
+use std::path::Path;
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+use std::slice;
+
+use omlx_engine_sys as sys;
+
+use crate::payload::Dtype;
+use crate::{Error, check, struct_size};
+
+/// Shape of the loaded model as the cache store needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineInfo {
+    pub vocab_size: u32,
+    pub num_layers: u32,
+    pub hidden_size: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub kv_dtype: Dtype,
+    pub kv_bytes_per_token: u64,
+}
+
+/// Sampling and stopping parameters of one sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeqParams {
+    /// The row finishes with [`Finish::Length`] at this count. Must be greater than 0.
+    pub max_tokens: u32,
+    /// 0 selects argmax.
+    pub temperature: f32,
+    /// Starts the key chain of the row when `temperature` is greater than 0.
+    pub seed: u64,
+    /// The row finishes with [`Finish::Stop`] on any of these tokens.
+    pub stop_tokens: Vec<u32>,
+}
+
+/// Why a row left the decode batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    Stop,
+    Length,
+}
+
+/// One token of one row. `logprobs` borrows engine memory, so the events of a
+/// step must be dropped before the next call that changes the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenEvent<'a> {
+    pub uid: u64,
+    pub token: u32,
+    pub finish: Option<Finish>,
+    /// Tokens held by the cache of the row, this token included.
+    pub cache_tokens: u32,
+    pub logprobs: &'a [f32],
+}
+
+struct Handle {
+    raw: NonNull<sys::omlx_engine>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: every sequence holds an Rc of this handle, so none is alive here,
+        // and Rc keeps the drop on the engine thread.
+        unsafe { sys::omlx_engine_free(self.raw.as_ptr()) };
+    }
+}
+
+struct Row {
+    sequence: Sequence,
+    decoding: bool,
+}
+
+/// A loaded model with its decode batch. Lives on the thread that loaded it.
+pub struct Engine {
+    rows: HashMap<u64, Row>,
+    events: Vec<sys::omlx_token_event>,
+    info: EngineInfo,
+    handle: Rc<Handle>,
+}
+
+impl Engine {
+    /// Loads `config.json` and `model*.safetensors` from `model_dir`. The
+    /// calling thread becomes the engine thread.
+    pub fn load(model_dir: &Path) -> Result<Engine, Error> {
+        let dir = CString::new(model_dir.as_os_str().as_encoded_bytes())
+            .map_err(|_| Error::Invalid("model_dir contains a NUL byte".to_owned()))?;
+        let params = sys::omlx_load_params {
+            struct_size: struct_size::<sys::omlx_load_params>(),
+            reserved: 0,
+            model_dir: dir.as_ptr(),
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: params and the out pointer are valid for the call.
+        check(unsafe { sys::omlx_engine_load(&params, &mut raw) })?;
+        let raw =
+            NonNull::new(raw).ok_or_else(|| Error::Internal("engine handle is null".to_owned()))?;
+        let handle = Rc::new(Handle { raw });
+
+        let mut described = sys::omlx_engine_info {
+            struct_size: struct_size::<sys::omlx_engine_info>(),
+            vocab_size: 0,
+            num_layers: 0,
+            hidden_size: 0,
+            num_kv_heads: 0,
+            head_dim: 0,
+            kv_dtype: 0,
+            reserved: 0,
+            kv_bytes_per_token: 0,
+        };
+        // SAFETY: the handle is alive and described is a valid out struct.
+        check(unsafe { sys::omlx_engine_describe(handle.raw.as_ptr(), &mut described) })?;
+        let kv_dtype = Dtype::from_code(described.kv_dtype)
+            .ok_or_else(|| Error::Internal("engine reported an unknown dtype".to_owned()))?;
+        Ok(Engine {
+            rows: HashMap::new(),
+            events: Vec::new(),
+            info: EngineInfo {
+                vocab_size: described.vocab_size,
+                num_layers: described.num_layers,
+                hidden_size: described.hidden_size,
+                num_kv_heads: described.num_kv_heads,
+                head_dim: described.head_dim,
+                kv_dtype,
+                kv_bytes_per_token: described.kv_bytes_per_token,
+            },
+            handle,
+        })
+    }
+
+    pub fn info(&self) -> EngineInfo {
+        self.info
+    }
+
+    /// Number of rows that the next [`Engine::decode_step`] advances.
+    pub fn batch_len(&self) -> usize {
+        self.rows.values().filter(|row| row.decoding).count()
+    }
+
+    /// Creates a detached sequence with an empty cache.
+    pub fn new_sequence(&self, params: &SeqParams) -> Result<Sequence, Error> {
+        let raw_params = sys::omlx_seq_params {
+            struct_size: struct_size::<sys::omlx_seq_params>(),
+            max_tokens: params.max_tokens,
+            temperature: params.temperature,
+            reserved: 0,
+            seed: params.seed,
+            stop_tokens: params.stop_tokens.as_ptr(),
+            n_stop_tokens: params.stop_tokens.len(),
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: the handle is alive; the engine copies the stop tokens before returning.
+        check(unsafe { sys::omlx_seq_new(self.handle.raw.as_ptr(), &raw_params, &mut raw) })?;
+        let raw = NonNull::new(raw)
+            .ok_or_else(|| Error::Internal("sequence handle is null".to_owned()))?;
+        Ok(Sequence {
+            raw,
+            _engine: Rc::clone(&self.handle),
+        })
+    }
+
+    /// Moves the sequence into the decode batch and returns its uid. The engine
+    /// runs `last_token` and samples the first output token, which the next
+    /// [`Engine::decode_step`] returns. On failure the sequence is dropped.
+    pub fn insert(&mut self, sequence: Sequence, last_token: u32) -> Result<u64, Error> {
+        let mut uid = 0u64;
+        // SAFETY: both handles are alive and the out pointer is valid.
+        check(unsafe {
+            sys::omlx_batch_insert(
+                self.handle.raw.as_ptr(),
+                sequence.raw.as_ptr(),
+                last_token,
+                &mut uid,
+            )
+        })?;
+        self.rows.insert(
+            uid,
+            Row {
+                sequence,
+                decoding: true,
+            },
+        );
+        Ok(uid)
+    }
+
+    /// One decode step for every row. A row whose event carries a finish
+    /// reason has left the batch; [`Engine::remove`] hands its sequence back.
+    pub fn decode_step(&mut self) -> Result<Vec<TokenEvent<'_>>, Error> {
+        let cap = self.batch_len();
+        self.events.clear();
+        self.events.resize(
+            cap,
+            sys::omlx_token_event {
+                struct_size: struct_size::<sys::omlx_token_event>(),
+                token: 0,
+                uid: 0,
+                finish: sys::OMLX_FINISH_NONE,
+                cache_tokens: 0,
+                logprobs: ptr::null(),
+            },
+        );
+        let mut n_events = 0usize;
+        // SAFETY: the buffer holds cap events and the out pointer is valid.
+        check(unsafe {
+            sys::omlx_decode_step(
+                self.handle.raw.as_ptr(),
+                self.events.as_mut_ptr(),
+                cap,
+                &mut n_events,
+            )
+        })?;
+        self.events.truncate(n_events);
+
+        let vocab = self.info.vocab_size as usize;
+        let mut out = Vec::with_capacity(n_events);
+        for event in &self.events {
+            let finish = match event.finish {
+                sys::OMLX_FINISH_NONE => None,
+                sys::OMLX_FINISH_STOP => Some(Finish::Stop),
+                sys::OMLX_FINISH_LENGTH => Some(Finish::Length),
+                _ => {
+                    return Err(Error::Internal(
+                        "engine reported an unknown finish reason".to_owned(),
+                    ));
+                }
+            };
+            if finish.is_some()
+                && let Some(row) = self.rows.get_mut(&event.uid)
+            {
+                row.decoding = false;
+            }
+            // SAFETY: the engine keeps vocab_size floats alive until the next decode
+            // step, and that call needs the &mut self that the result borrows.
+            let logprobs = unsafe { slice::from_raw_parts(event.logprobs, vocab) };
+            out.push(TokenEvent {
+                uid: event.uid,
+                token: event.token,
+                finish,
+                cache_tokens: event.cache_tokens,
+                logprobs,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Hands back the sequence of `uid` with its cache. A row that is still
+    /// decoding is taken out of the batch first.
+    pub fn remove(&mut self, uid: u64) -> Result<Sequence, Error> {
+        match self.rows.entry(uid) {
+            Entry::Vacant(_) => Err(Error::Invalid("uid is not held by this engine".to_owned())),
+            Entry::Occupied(entry) => {
+                if entry.get().decoding {
+                    let mut detached = ptr::null_mut();
+                    // SAFETY: the handle is alive and the out pointer is valid.
+                    check(unsafe {
+                        sys::omlx_batch_remove(self.handle.raw.as_ptr(), uid, &mut detached)
+                    })?;
+                }
+                Ok(entry.remove().sequence)
+            }
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for (uid, row) in &self.rows {
+            if row.decoding {
+                let mut detached = ptr::null_mut();
+                // SAFETY: the handle is alive; a row must leave the batch before its
+                // sequence can be freed.
+                unsafe { sys::omlx_batch_remove(self.handle.raw.as_ptr(), *uid, &mut detached) };
+            }
+        }
+    }
+}
+
+/// One conversation's cache and sampling state. Lives on the engine thread.
+pub struct Sequence {
+    raw: NonNull<sys::omlx_seq>,
+    _engine: Rc<Handle>,
+}
+
+impl Sequence {
+    /// Runs `tokens` through the model, appends them to the cache and returns
+    /// the number of tokens the cache holds.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, Error> {
+        let mut result = sys::omlx_prefill_result {
+            struct_size: struct_size::<sys::omlx_prefill_result>(),
+            cache_tokens: 0,
+        };
+        // SAFETY: the sequence is alive and detached; tokens is valid for its length.
+        check(unsafe {
+            sys::omlx_prefill(
+                self.raw.as_ptr(),
+                tokens.as_ptr(),
+                tokens.len(),
+                &mut result,
+            )
+        })?;
+        Ok(result.cache_tokens)
+    }
+}
+
+impl Drop for Sequence {
+    fn drop(&mut self) {
+        // SAFETY: a sequence owned by safe code is detached: Engine::insert takes
+        // ownership and Engine::drop detaches its rows first.
+        unsafe { sys::omlx_seq_free(self.raw.as_ptr()) };
+    }
+}
+```
+
+- [ ] **Step 6: Run the tests and the linters**
+
+Run: `cd native && export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && CARGO_BUILD_JOBS=2 cargo test -p omlx-engine && cargo fmt -p omlx-engine --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-engine --all-targets -- -D warnings`
+Expected: `tests/engine.rs` reports `test result: ok. 8 passed`; no fmt output; clippy `Finished` with no warnings.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add native/crates/omlx-engine
+git commit -m "feat(omlx-engine): safe engine and sequence handles over omlx_engine.h
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 9: omlx-engine payloads
+
+**Model:** sonnet
+**Chain:** engine
+**Depends on:** 8
+
+**Files:**
+- Modify: `native/crates/omlx-engine/src/lib.rs` (exports, `CACHE_END`, `Payload` send check)
+- Modify: `native/crates/omlx-engine/src/payload.rs` (`Dtype::code`, `TensorView`, `Payload`)
+- Modify: `native/crates/omlx-engine/src/engine.rs` (imports, `Sequence::extract`, `Sequence::restore`)
+- Test: `native/crates/omlx-engine/tests/payload.rs`
+
+**Interfaces:**
+- Consumes: Task 8 `Engine`, `Sequence` (fields `raw: NonNull<sys::omlx_seq>`, `_engine`), `Dtype::from_code`, `check`, `struct_size`, `Error`, and the helpers of `tests/common/mod.rs` (`golden`, `greedy`, `records`, `start`, `step_one`, `tokens`); Task 7 `omlx_cache_extract`, `omlx_payload_views`, `omlx_payload_release`, `omlx_cache_restore`, `omlx_tensor_view`, `omlx_cache_block`, `OMLX_MAX_DIMS`, `OMLX_CACHE_END`.
+- Produces:
+  - `pub const CACHE_END: u32` (= `OMLX_CACHE_END`).
+  - `pub struct TensorView<'a> { pub name: &'a str, pub dtype: Dtype, pub shape: Vec<u64>, pub data: &'a [u8] }`.
+  - `pub struct Payload` (`Send`, releases the C payload on drop): `tensors(&self) -> Result<Vec<TensorView<'_>>, Error>` (keys then values per layer).
+  - `Sequence::extract(&self, tokens: Range<u32>) -> Result<Payload, Error>`; `Sequence::restore(&mut self, blocks: &[&[TensorView<'_>]]) -> Result<(), Error>` (a shape with more than 8 dimensions is `Error::CacheCorrupt("cache block has too many dimensions")` before any C call; names are not read).
+
+- [ ] **Step 1: Write the failing test**
+
+Create `native/crates/omlx-engine/tests/payload.rs`. `extract_then_restore_continues_with_identical_tokens` is the E9 restore criterion through safe Rust; `a_payload_moves_to_another_thread_and_outlives_the_engine` covers Review Focus item 5:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Cache extract and restore through the safe wrapper.
+
+mod common;
+
+use std::thread;
+
+use common::{golden, greedy, records, start, step_one, tokens};
+use omlx_engine::{CACHE_END, Dtype, Engine, Error, Sequence, TensorView};
+
+struct HostTensor {
+    name: String,
+    shape: Vec<u64>,
+    data: Vec<u8>,
+}
+
+fn copy_out(sequence: &Sequence, begin: u32, end: u32) -> Vec<HostTensor> {
+    let payload = sequence.extract(begin..end).unwrap();
+    payload
+        .tensors()
+        .unwrap()
+        .into_iter()
+        .map(|tensor| {
+            assert_eq!(tensor.dtype, Dtype::Float32);
+            HostTensor {
+                name: tensor.name.to_owned(),
+                shape: tensor.shape,
+                data: tensor.data.to_vec(),
+            }
+        })
+        .collect()
+}
+
+fn views(block: &[HostTensor]) -> Vec<TensorView<'_>> {
+    block
+        .iter()
+        .map(|tensor| TensorView {
+            name: &tensor.name,
+            dtype: Dtype::Float32,
+            shape: tensor.shape.clone(),
+            data: &tensor.data,
+        })
+        .collect()
+}
+
+#[test]
+fn extract_then_restore_continues_with_identical_tokens() {
+    let golden_record = &records("greedy.jsonl")[0];
+    let prompt = tokens(&golden_record["prompt"]);
+    let want = tokens(&golden_record["tokens"]);
+
+    let mut engine = Engine::load(&golden("model")).unwrap();
+    let first = engine.new_sequence(&greedy(80)).unwrap();
+    let uid = start(&mut engine, first, &prompt);
+    let mut held = 0;
+    for want_token in &want[..8] {
+        let (_, token, _, cache_tokens) = step_one(&mut engine);
+        assert_eq!(token, *want_token);
+        held = cache_tokens;
+    }
+    assert_eq!(held, 14);
+    let first = engine.remove(uid).unwrap();
+    assert_eq!(engine.batch_len(), 0);
+
+    let head = copy_out(&first, 0, 5);
+    let tail = copy_out(&first, 5, held - 1);
+    let names: Vec<&str> = head.iter().map(|tensor| tensor.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "layers.0.keys",
+            "layers.0.values",
+            "layers.1.keys",
+            "layers.1.values"
+        ]
+    );
+    assert_eq!(head[0].shape, [1, 2, 5, 8]);
+    assert_eq!(tail[3].shape, [1, 2, 8, 8]);
+    assert_eq!(tail[3].data.len(), 512);
+    drop(first);
+
+    let mut second = engine.new_sequence(&greedy(72)).unwrap();
+    second.restore(&[&views(&head), &views(&tail)]).unwrap();
+    let second_uid = engine.insert(second, want[7]).unwrap();
+    for (i, want_token) in want.iter().enumerate().skip(8) {
+        let (uid, token, _, cache_tokens) = step_one(&mut engine);
+        assert_eq!(uid, second_uid);
+        assert_eq!(token, *want_token);
+        assert_eq!(cache_tokens as usize, prompt.len() + i + 1);
+    }
+}
+
+#[test]
+fn a_block_that_does_not_fit_the_model_is_cache_corrupt() {
+    let engine = Engine::load(&golden("model")).unwrap();
+    let mut source = engine.new_sequence(&greedy(4)).unwrap();
+    assert_eq!(source.prefill(&[1, 2, 3]).unwrap(), 3);
+    let block = copy_out(&source, 0, CACHE_END);
+    assert_eq!(block[0].shape, [1, 2, 3, 8]);
+
+    let mut target = engine.new_sequence(&greedy(4)).unwrap();
+    let mut short = views(&block);
+    short[1].data = &short[1].data[..40];
+    assert_eq!(
+        target.restore(&[&short]).err(),
+        Some(Error::CacheCorrupt(
+            "cache block has the wrong byte size".to_owned()
+        ))
+    );
+    let mut wrong_dtype = views(&block);
+    wrong_dtype[0].dtype = Dtype::Float16;
+    assert_eq!(
+        target.restore(&[&wrong_dtype]).err(),
+        Some(Error::CacheCorrupt(
+            "cache block has the wrong dtype".to_owned()
+        ))
+    );
+    let mut deep = views(&block);
+    deep[0].shape = vec![1; 9];
+    assert_eq!(
+        target.restore(&[&deep]).err(),
+        Some(Error::CacheCorrupt(
+            "cache block has too many dimensions".to_owned()
+        ))
+    );
+
+    target.restore(&[&views(&block)]).unwrap();
+    let restored = copy_out(&target, 0, CACHE_END);
+    for (got, want) in restored.iter().zip(&block) {
+        assert_eq!(got.data, want.data);
+    }
+}
+
+#[test]
+fn a_payload_moves_to_another_thread_and_outlives_the_engine() {
+    let engine = Engine::load(&golden("model")).unwrap();
+    let mut sequence = engine.new_sequence(&greedy(4)).unwrap();
+    assert_eq!(sequence.prefill(&[1, 2, 3, 4]).unwrap(), 4);
+    let payload = sequence.extract(0..CACHE_END).unwrap();
+    drop(sequence);
+    drop(engine);
+
+    let bytes = thread::spawn(move || {
+        let tensors = payload.tensors().unwrap();
+        tensors
+            .iter()
+            .map(|tensor| tensor.data.len())
+            .sum::<usize>()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(bytes, 1024);
+}
+
+#[test]
+fn a_range_outside_the_cache_is_invalid() {
+    let engine = Engine::load(&golden("model")).unwrap();
+    let mut sequence = engine.new_sequence(&greedy(4)).unwrap();
+    let outside = Some(Error::Invalid(
+        "token range is outside the cache".to_owned(),
+    ));
+    assert_eq!(sequence.extract(0..1).err(), outside);
+    assert_eq!(sequence.prefill(&[1, 2]).unwrap(), 2);
+    assert_eq!(sequence.extract(1..1).err(), outside);
+    assert_eq!(sequence.extract(0..3).err(), outside);
+    let payload = sequence.extract(1..CACHE_END).unwrap();
+    let shapes: Vec<Vec<u64>> = payload
+        .tensors()
+        .unwrap()
+        .into_iter()
+        .map(|tensor| tensor.shape)
+        .collect();
+    assert_eq!(shapes, vec![vec![1, 2, 1, 8]; 4]);
+}
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `cd native && export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && CARGO_BUILD_JOBS=2 cargo test -p omlx-engine --test payload`
+Expected: FAIL to compile, `error[E0432]: unresolved imports 'omlx_engine::CACHE_END', 'omlx_engine::TensorView'` and `error[E0599]: no method named 'extract' found` / `no method named 'restore' found`.
+
+- [ ] **Step 3: Write the payload types**
+
+Replace `native/crates/omlx-engine/src/payload.rs` with:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+use std::ffi::CStr;
+use std::ptr::{self, NonNull};
+use std::slice;
+
+use omlx_engine_sys as sys;
+
+use crate::{Error, check};
+
+/// Element type of a cache tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dtype {
+    Float16,
+    BFloat16,
+    Float32,
+}
+
+impl Dtype {
+    pub(crate) fn from_code(code: u32) -> Option<Dtype> {
+        match code {
+            sys::OMLX_DTYPE_FLOAT16 => Some(Dtype::Float16),
+            sys::OMLX_DTYPE_BFLOAT16 => Some(Dtype::BFloat16),
+            sys::OMLX_DTYPE_FLOAT32 => Some(Dtype::Float32),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Dtype::Float16 => sys::OMLX_DTYPE_FLOAT16,
+            Dtype::BFloat16 => sys::OMLX_DTYPE_BFLOAT16,
+            Dtype::Float32 => sys::OMLX_DTYPE_FLOAT32,
+        }
+    }
+}
+
+/// One cache tensor in host memory: `layers.<i>.keys` or `layers.<i>.values`,
+/// shape `[1, kv_heads, tokens, head_dim]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorView<'a> {
+    pub name: &'a str,
+    pub dtype: Dtype,
+    pub shape: Vec<u64>,
+    pub data: &'a [u8],
+}
+
+/// Host copy of a token range of a sequence cache.
+#[derive(Debug)]
+pub struct Payload {
+    raw: NonNull<sys::omlx_payload>,
+}
+
+// SAFETY: a payload owns plain host buffers and the C functions that take one run on any thread.
+unsafe impl Send for Payload {}
+
+impl Payload {
+    pub(crate) fn from_raw(raw: NonNull<sys::omlx_payload>) -> Payload {
+        Payload { raw }
+    }
+
+    /// The tensors of the payload: keys then values for each layer.
+    pub fn tensors(&self) -> Result<Vec<TensorView<'_>>, Error> {
+        let mut views = ptr::null();
+        let mut n_views = 0usize;
+        // SAFETY: the payload is alive and both out pointers are valid.
+        check(unsafe { sys::omlx_payload_views(self.raw.as_ptr(), &mut views, &mut n_views) })?;
+        if n_views == 0 {
+            return Ok(Vec::new());
+        }
+        // SAFETY: the payload owns n_views views until it is released, which needs ownership of self.
+        let raw = unsafe { slice::from_raw_parts(views, n_views) };
+        raw.iter()
+            .map(|view| {
+                let dtype = Dtype::from_code(view.dtype)
+                    .ok_or_else(|| Error::Internal("payload has an unknown dtype".to_owned()))?;
+                let shape = view
+                    .shape
+                    .get(..view.ndim as usize)
+                    .ok_or_else(|| Error::Internal("payload has too many dimensions".to_owned()))?
+                    .to_vec();
+                // SAFETY: name is a NUL-terminated string owned by the payload.
+                let name = unsafe { CStr::from_ptr(view.name) }
+                    .to_str()
+                    .map_err(|_| Error::Internal("payload name is not UTF-8".to_owned()))?;
+                // SAFETY: data points at nbytes bytes owned by the payload.
+                let data = unsafe { slice::from_raw_parts(view.data.cast::<u8>(), view.nbytes) };
+                Ok(TensorView {
+                    name,
+                    dtype,
+                    shape,
+                    data,
+                })
+            })
+            .collect()
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from omlx_cache_extract and is released exactly once.
+        unsafe { sys::omlx_payload_release(self.raw.as_ptr()) };
+    }
+}
+```
+
+Replace `native/crates/omlx-engine/src/lib.rs` with (compared with Task 8: the crate doc mentions `Payload`, the exports add `Payload` and `TensorView`, `CACHE_END` is new, and the send check covers `Payload`):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Safe wrapper over the native MLX engine.
+//!
+//! An [`Engine`] and its [`Sequence`]s belong to the thread that loaded the
+//! engine. Both are `!Send`, so safe code cannot make the call that the C
+//! library answers with `OMLX_E_WRONG_THREAD`. A [`Payload`] holds host bytes
+//! and may move to another thread.
+
+mod engine;
+mod payload;
+
+use std::ffi::CStr;
+
+use omlx_engine_sys as sys;
+
+pub use engine::{Engine, EngineInfo, Finish, SeqParams, Sequence, TokenEvent};
+pub use payload::{Dtype, Payload, TensorView};
+
+/// End bound for [`Sequence::extract`] that means "every token the cache holds".
+pub const CACHE_END: u32 = sys::OMLX_CACHE_END;
+
+/// A failed engine call: the status of `omlx_engine.h` with the message of `omlx_last_error`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("out of memory: {0}")]
+    OutOfMemory(String),
+    #[error("cache corrupt: {0}")]
+    CacheCorrupt(String),
+    #[error("overflow: {0}")]
+    Overflow(String),
+    #[error("invalid: {0}")]
+    Invalid(String),
+    #[error("wrong thread: {0}")]
+    WrongThread(String),
+    #[error("internal: {0}")]
+    Internal(String),
+}
+
+/// Limits for the MLX allocator. A zero keeps the current limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    pub memory_limit_bytes: u64,
+    pub cache_limit_bytes: u64,
+}
+
+/// Allocator counters of the MLX runtime in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub active_bytes: u64,
+    pub cache_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+/// ABI version of the linked engine library.
+pub fn abi_version() -> u32 {
+    // SAFETY: the function takes no arguments and reads a constant.
+    unsafe { sys::omlx_abi_version() }
+}
+
+/// Applies allocator limits to the MLX runtime.
+pub fn init_runtime(config: RuntimeConfig) -> Result<(), Error> {
+    let raw = sys::omlx_rt_config {
+        struct_size: struct_size::<sys::omlx_rt_config>(),
+        reserved: 0,
+        memory_limit_bytes: config.memory_limit_bytes,
+        cache_limit_bytes: config.cache_limit_bytes,
+    };
+    // SAFETY: raw is a valid omlx_rt_config for the duration of the call.
+    check(unsafe { sys::omlx_rt_init(&raw) })
+}
+
+/// Reads the allocator counters of the MLX runtime.
+pub fn memory_stats() -> Result<MemoryStats, Error> {
+    let mut raw = sys::omlx_memory_stats {
+        struct_size: struct_size::<sys::omlx_memory_stats>(),
+        reserved: 0,
+        active_bytes: 0,
+        cache_bytes: 0,
+        peak_bytes: 0,
+    };
+    // SAFETY: raw is a valid omlx_memory_stats that the call fills in.
+    check(unsafe { sys::omlx_rt_memory(&mut raw) })?;
+    Ok(MemoryStats {
+        active_bytes: raw.active_bytes,
+        cache_bytes: raw.cache_bytes,
+        peak_bytes: raw.peak_bytes,
+    })
+}
+
+pub(crate) fn struct_size<T>() -> u32 {
+    size_of::<T>() as u32
+}
+
+pub(crate) fn check(status: sys::omlx_status) -> Result<(), Error> {
+    if status == sys::OMLX_OK {
+        return Ok(());
+    }
+    // SAFETY: omlx_last_error returns a NUL-terminated string that this thread owns
+    // until its next engine call.
+    let message = unsafe { CStr::from_ptr(sys::omlx_last_error()) }
+        .to_string_lossy()
+        .into_owned();
+    Err(match status {
+        sys::OMLX_UNSUPPORTED => Error::Unsupported(message),
+        sys::OMLX_E_OOM => Error::OutOfMemory(message),
+        sys::OMLX_E_CACHE_CORRUPT => Error::CacheCorrupt(message),
+        sys::OMLX_E_OVERFLOW => Error::Overflow(message),
+        sys::OMLX_E_INVALID => Error::Invalid(message),
+        sys::OMLX_E_WRONG_THREAD => Error::WrongThread(message),
+        _ => Error::Internal(message),
+    })
+}
+
+trait AmbiguousIfSend<A> {
+    fn probe() {}
+}
+impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+// Fails to compile if a handle becomes Send: the probe would then have two candidates.
+const _: fn() = || {
+    let _ = <Engine as AmbiguousIfSend<_>>::probe;
+    let _ = <Sequence as AmbiguousIfSend<_>>::probe;
+};
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Payload>();
+    assert_send::<Error>();
+};
+```
+
+- [ ] **Step 4: Add extract and restore to `Sequence`**
+
+In `native/crates/omlx-engine/src/engine.rs`, add `use std::ops::Range;` after `use std::ffi::CString;`, change `use crate::payload::Dtype;` to `use crate::payload::{Dtype, Payload, TensorView};`, and insert inside `impl Sequence`, after `prefill`:
+
+```rust
+    /// Copies the cache tokens in `tokens` into host memory. The end bound
+    /// may be [`crate::CACHE_END`].
+    pub fn extract(&self, tokens: Range<u32>) -> Result<Payload, Error> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: the sequence is alive and the out pointer is valid.
+        check(unsafe {
+            sys::omlx_cache_extract(self.raw.as_ptr(), tokens.start, tokens.end, &mut raw)
+        })?;
+        NonNull::new(raw)
+            .map(Payload::from_raw)
+            .ok_or_else(|| Error::Internal("payload handle is null".to_owned()))
+    }
+
+    /// Fills the empty cache from blocks that cover consecutive token ranges.
+    /// Each block lists keys then values for each layer; names are not read.
+    /// A block that does not fit the model is [`Error::CacheCorrupt`] and
+    /// leaves the cache empty.
+    pub fn restore(&mut self, blocks: &[&[TensorView<'_>]]) -> Result<(), Error> {
+        let mut raw_views = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let mut views = Vec::with_capacity(block.len());
+            for tensor in *block {
+                let mut shape = [0u64; sys::OMLX_MAX_DIMS];
+                shape
+                    .get_mut(..tensor.shape.len())
+                    .ok_or_else(|| {
+                        Error::CacheCorrupt("cache block has too many dimensions".to_owned())
+                    })?
+                    .copy_from_slice(&tensor.shape);
+                views.push(sys::omlx_tensor_view {
+                    struct_size: struct_size::<sys::omlx_tensor_view>(),
+                    dtype: tensor.dtype.code(),
+                    ndim: tensor.shape.len() as u32,
+                    reserved: 0,
+                    shape,
+                    data: tensor.data.as_ptr().cast(),
+                    nbytes: tensor.data.len(),
+                    name: ptr::null(),
+                });
+            }
+            raw_views.push(views);
+        }
+        let raw_blocks: Vec<sys::omlx_cache_block> = raw_views
+            .iter()
+            .map(|views| sys::omlx_cache_block {
+                struct_size: struct_size::<sys::omlx_cache_block>(),
+                reserved: 0,
+                views: views.as_ptr(),
+                n_views: views.len(),
+            })
+            .collect();
+        // SAFETY: raw_blocks and raw_views outlive the call and the engine copies the bytes.
+        check(unsafe {
+            sys::omlx_cache_restore(self.raw.as_ptr(), raw_blocks.as_ptr(), raw_blocks.len())
+        })
+    }
+```
+
+- [ ] **Step 5: Run the tests and the linters**
+
+Run: `cd native && export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && CARGO_BUILD_JOBS=2 cargo test -p omlx-engine && cargo fmt -p omlx-engine --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-engine --all-targets -- -D warnings`
+Expected: `tests/engine.rs` `test result: ok. 8 passed`, `tests/payload.rs` `test result: ok. 4 passed`; no fmt output; clippy `Finished` with no warnings.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add native/crates/omlx-engine
+git commit -m "feat(omlx-engine): cache payloads, extract and restore
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 10: Exit check (E9)
+
+**Model:** sonnet
+**Chain:** exit
+**Depends on:** 1, 2, 3, 4, 5, 6, 7, 8, 9
+
+**Files:**
+- Create (git-excluded workspace, not committed): `.superpowers/sdd/engine-spike/exit-results.md`
+
+**Interfaces:**
+- Consumes: everything Tasks 1 to 9 committed.
+- Produces: `exit-results.md` with one line per E9 criterion and the commands' summary lines. No source file changes. If any check fails, stop and report the failing output instead of editing code in this task.
+
+E9, as `.superpowers/tracks.md` states it, maps to these checks:
+
+| Criterion | Evidence |
+|---|---|
+| Greedy ids for a batch of 3 with staggered insert and remove equal `BatchGenerator` for at least 64 steps | `test_engine_parity` `staggered_batch_matches_mlx_lm` and Rust `staggered_batch_matches_batch_generator`: 84 calls, 80 with events, widest batch 3 |
+| Single-sequence logits within 1e-4 of mlx-lm | `test_llama` `logits_match_mlx_lm` (18 rows, two models); `test_engine_parity` and Rust `greedy_tokens_and_logprobs_match_mlx_lm` (log-probabilities of 4 steps) |
+| Extract then restore continues with identical tokens | `test_engine_parity` `restored_cache_continues_with_identical_tokens`, Rust `extract_then_restore_continues_with_identical_tokens` |
+| A call from a foreign thread returns `OMLX_E_WRONG_THREAD` | `test_engine_contract` `foreign_thread_calls_are_refused` (7 functions), Rust `omlx-engine-sys` `a_call_from_a_foreign_thread_is_wrong_thread` |
+| The header compiles as C11 and C++20 | `abi_c11` (C11, `-Wpedantic -Werror`) and `src/engine.cpp` (C++20) |
+| Native tests pass under ASan and UBSan | the `build/san` ctest run |
+
+- [ ] **Step 1: The oracle still reproduces the committed goldens**
+
+Run: `. /tmp/claude-0/s/147748966392/scratchpad/pyref/bin/activate && python -m pytest -p no:cacheprovider -n 0 tests/conformance/test_extract_engine_oracle.py`
+Expected: `3 passed`.
+
+- [ ] **Step 2: C++ tests, fresh build**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && rm -rf native/engine/build/exit && cmake -S native/engine -B native/engine/build/exit -G Ninja -DCMAKE_BUILD_TYPE=Debug && ninja -C native/engine/build/exit -j2 && ctest --test-dir native/engine/build/exit --output-on-failure`
+Expected: `100% tests passed, 0 tests failed out of 6` (`abi_c11`, `test_json`, `test_kv_cache`, `test_llama`, `test_engine_parity`, `test_engine_contract`).
+
+- [ ] **Step 3: C++ tests under ASan and UBSan**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && rm -rf native/engine/build/san && cmake -S native/engine -B native/engine/build/san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DOMLX_ENGINE_SANITIZE=ON && ninja -C native/engine/build/san -j2 && ctest --test-dir native/engine/build/san --output-on-failure && ldd native/engine/build/san/tests/test_engine_contract | grep -cE 'libasan|libubsan'`
+Expected: `100% tests passed, 0 tests failed out of 6`, then `2`.
+
+- [ ] **Step 4: Rust crates, tests and lints**
+
+Run: `cd native && export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && CARGO_BUILD_JOBS=2 cargo test -p omlx-engine-sys -p omlx-engine && cargo fmt -p omlx-engine-sys -p omlx-engine --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-engine-sys -p omlx-engine --all-targets -- -D warnings`
+Expected: `tests/engine.rs` 8 passed, `tests/payload.rs` 4 passed, `tests/abi.rs` 5 passed, the unit and doc test binaries 0 passed; no fmt output; clippy `Finished` with no warnings.
+
+Run: `grep -rnE 'unwrap\(\)|expect\(|TODO|FIXME|println!|dbg!' native/crates/omlx-engine/src native/crates/omlx-engine-sys/src; grep -rnE 'TODO|FIXME|printf|std::cout|std::cerr' native/engine/src native/engine/include`
+Expected: no output.
+
+- [ ] **Step 5: The default workspace build does not need MLX**
+
+Run: `cd native && env -u MLX_ROOT -u CMAKE_PREFIX_PATH CARGO_BUILD_JOBS=2 cargo build`
+Expected: `Finished` (the default members do not include the engine crates).
+
+- [ ] **Step 6: Record the results**
+
+Write `.superpowers/sdd/engine-spike/exit-results.md` with: the branch head (`git rev-parse --short HEAD`), one line per row of the table above with `pass` and the test names that showed it, the summary lines of Steps 1 to 5, and the output of `git status --short` (expected: empty; if `native/Cargo.lock` shows as modified, leave it unstaged and say so). Nothing is committed in this task.
