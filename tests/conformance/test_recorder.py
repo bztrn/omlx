@@ -2,6 +2,7 @@
 """Tests for the golden HTTP recorder, its replay mode and the OpenAPI snapshot."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -53,13 +54,16 @@ def socket_dir() -> Iterator[Path]:
         yield Path(directory)
 
 
-def run_pytest(*args: str) -> subprocess.CompletedProcess:
+def run_pytest(
+    *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n", "0", *args],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=600,
+        env=env,
     )
 
 
@@ -90,6 +94,7 @@ def test_serve_on_uds_reports_the_testclient_peer(socket_dir):
         ) as client,
     ):
         assert client.get("/peer").json() == ["testclient", 50000, "testserver"]
+    assert not socket.exists()
 
 
 def test_record_writes_every_exchange(socket_dir):
@@ -135,13 +140,16 @@ def test_record_and_replay_options_are_exclusive():
     assert "choose --omlx-http-record or --omlx-http-replay" in result.stderr
 
 
-def replay(golden_dir: Path, *test_files: str) -> subprocess.CompletedProcess:
+def replay(
+    golden_dir: Path, *test_files: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     return run_pytest(
         "-p",
         "tests.conformance.recorder",
         f"--omlx-http-replay={golden_dir}",
         f"--omlx-conform={CONFORM}",
         *test_files,
+        env=env,
     )
 
 
@@ -174,6 +182,22 @@ def test_replay_of_a_fresh_recording_has_no_difference(socket_dir):
         '::test_two_calls #0 GET /text?x=1: body /word: golden "hullo" != actual "hello"'
     )
     assert "omlx-http-replay: 2 exchanges, 1 differences" in result.stdout
+
+
+@needs_conform
+def test_replay_leaves_no_temporary_files(socket_dir):
+    tmp = socket_dir / "tmp"
+    tmp.mkdir()
+    result = replay(
+        GOLDEN_DIR,
+        "tests/test_sse_keepalive.py",
+        "-k",
+        "TestStreamingRoutesShareKeepaliveIdentity",
+        env={**os.environ, "TMPDIR": str(tmp)},
+    )
+    assert result.returncode == 0, result.stdout
+    assert "omlx-http-replay: 2 exchanges, 0 differences" in result.stdout
+    assert sorted(path.name for path in tmp.glob("omlx-http-*")) == []
 
 
 @needs_conform

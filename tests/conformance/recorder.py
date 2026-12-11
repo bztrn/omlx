@@ -12,6 +12,7 @@ import base64
 import contextlib
 import copy
 import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -102,6 +103,7 @@ def serve_on_uds(app: ASGIApp, path: Path) -> Iterator[None]:
         server.should_exit = True
         thread.join()
         listener.close()
+        path.unlink()
 
 
 def _body_fields(body: bytes) -> dict[str, str]:
@@ -190,6 +192,7 @@ class HttpGoldens:
 
     def uninstall(self) -> None:
         _TestClientTransport.handle_request = self._original
+        shutil.rmtree(self._tmp)
 
     def start_test(self, nodeid: str) -> None:
         self.nodeid = nodeid
