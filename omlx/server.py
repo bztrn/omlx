@@ -344,6 +344,14 @@ class ServerState:
     # Snapshot at init_server(). Settings may be edited while this process is
     # running, but routes, navigation, and Bonjour switch together on restart.
     distributed_inference_enabled: bool = False
+    # Pid of the front door when this process is its worker. Clients and the
+    # process supervisor know the server by that pid, not by the worker's.
+    supervisor_pid: int | None = None
+
+    @property
+    def server_pid(self) -> int:
+        """The pid that stands for the server towards clients and supervisors."""
+        return self.supervisor_pid or os.getpid()
 
 
 # Global server state instance
@@ -2555,6 +2563,7 @@ def init_server(
     scheduler_config=None,
     api_key: str | None = None,
     global_settings: object | None = None,
+    supervisor_pid: int | None = None,
 ):
     """
     Initialize server with model directories for multi-model serving.
@@ -2648,7 +2657,10 @@ def init_server(
         Path(global_settings.base_path) if global_settings else Path.home() / ".omlx"
     )
     _server_state.settings_manager = ModelSettingsManager(base_path)
-    _server_state.gpu_power_limiter = gpu_power.GpuPowerLimiter(base_path)
+    _server_state.supervisor_pid = supervisor_pid
+    _server_state.gpu_power_limiter = gpu_power.GpuPowerLimiter(
+        base_path, owner_pid=supervisor_pid
+    )
     _server_state.gpu_power_limiter.recover()
 
     # Get pinned models from settings file only (managed via admin page)
@@ -3500,7 +3512,7 @@ async def health(response: Response):
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "mcp": mcp_info,
-        "pid": os.getpid(),
+        "pid": _server_state.server_pid,
     }
 
 

@@ -21,8 +21,10 @@ import errno
 import faulthandler
 import math
 import os
+import shutil
 import socket
 import sys
+import threading
 from pathlib import Path
 
 from ._version import __version__
@@ -196,6 +198,83 @@ def _is_local_address(host: str) -> bool:
     return True
 
 
+# The shortest sun_path of the supported systems (macOS), without its terminator.
+_UDS_PATH_LIMIT = 103
+
+
+def _front_door_command(settings, http_hosts, bind_hosts) -> list[str] | None:
+    """Build the command that hands this process over to the native front door.
+
+    Returns None when ``server.front_door`` is not ``native`` or the front door
+    cannot be used; the Python server then listens itself.
+    """
+    # tests/test_cli.py runs serve_command with SimpleNamespace settings without it.
+    if getattr(settings.server, "front_door", "python") != "native":
+        return None
+    from .integrations.base import bracket_host
+
+    binary = Path(sys.executable).with_name("omlx-server")
+    if not binary.is_file():
+        found = shutil.which("omlx-server")
+        if found is None:
+            print(
+                "Warning: server.front_door is native but omlx-server is not "
+                "installed (run `make native`); using the Python server"
+            )
+            return None
+        binary = Path(found)
+    run_dir = Path(settings.base_path) / "run"
+    uds = run_dir / f"pyhost-{settings.server.port}.sock"
+    if len(os.fsencode(uds)) > _UDS_PATH_LIMIT:
+        print(f"Warning: {uds} is too long for a Unix socket; using the Python server")
+        return None
+    # Only this user may reach the worker: it trusts the peer address it is told.
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.chmod(0o700)
+
+    command = [str(binary)]
+    for h in http_hosts:
+        command += ["--listen", f"{bracket_host(h)}:{settings.server.port}"]
+    if settings.tls.enabled:
+        for h in bind_hosts:
+            command += ["--tls-listen", f"{bracket_host(h)}:{settings.tls.port}"]
+        command += [
+            "--tls-cert",
+            str(Path(settings.tls.cert_file).expanduser()),
+            "--tls-key",
+            str(Path(settings.tls.key_file).expanduser()),
+        ]
+    command += ["--upstream-uds", str(uds), "--log-level", settings.server.log_level]
+    command += ["--", sys.executable, *sys.orig_argv[1:]]
+    command += ["--worker", "--uds", str(uds), "--supervisor-pid", str(os.getpid())]
+    return command
+
+
+def _watch_lifeline() -> None:
+    """Exit as soon as stdin ends: the front door held its other end and is gone."""
+
+    def watch() -> None:
+        with contextlib.suppress(OSError):
+            while os.read(0, 4096):
+                pass
+        os._exit(1)
+
+    threading.Thread(target=watch, name="omlx-lifeline", daemon=True).start()
+
+
+def _bind_worker_socket(uds: str, **options):
+    """Bind the Unix socket on which a worker serves the front door."""
+    from .worker.peer_scope import WorkerConfig
+
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(uds)
+    config = WorkerConfig("omlx.server:app", uds=uds, **options)
+    sock = config.bind_socket()
+    # uvicorn opens the socket to every local user; see _front_door_command.
+    os.chmod(uds, 0o600)
+    return config, [sock]
+
+
 def _with_https_listener(http_config, https_config, https_sockets):
     import uvicorn
 
@@ -249,20 +328,27 @@ def serve_command(args):
 
     process_title.set_process_title()
 
+    # A worker serves the native front door, which started it from the same
+    # command line after the steps up to the bind below ran once already.
+    worker = getattr(args, "worker", False)
+    if worker:
+        _watch_lifeline()
+
     try:
         from ._build_info import build_number
     except ImportError:
         build_number = None
 
-    # Print version banner
-    print("\033[33moMLX - LLM inference, optimized for your Mac\033[0m")
-    print("\033[33m├─ https://github.com/jundot/omlx\033[0m")
-    if build_number:
-        print(f"\033[33m├─ Version: {__version__}\033[0m")
-        print(f"\033[33m└─ Build: {build_number}\033[0m")
-    else:
-        print(f"\033[33m└─ Version: {__version__}\033[0m")
-    print()
+    if not worker:
+        # Print version banner
+        print("\033[33moMLX - LLM inference, optimized for your Mac\033[0m")
+        print("\033[33m├─ https://github.com/jundot/omlx\033[0m")
+        if build_number:
+            print(f"\033[33m├─ Version: {__version__}\033[0m")
+            print(f"\033[33m└─ Build: {build_number}\033[0m")
+        else:
+            print(f"\033[33m└─ Version: {__version__}\033[0m")
+        print()
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
@@ -360,7 +446,7 @@ def serve_command(args):
 
     # Save CLI args to settings.json if non-default values provided
     saved_overrides: list[str] = []
-    if _has_cli_overrides(args):
+    if not worker and _has_cli_overrides(args):
         try:
             saved_overrides = settings.save_cli_overrides(args)
             print("Saved CLI arguments to settings.json")
@@ -375,7 +461,8 @@ def serve_command(args):
         include_request_id=True,
         retention_days=settings.logging.retention_days,
     )
-    print(f"Log directory: {log_dir}")
+    if not worker:
+        print(f"Log directory: {log_dir}")
     for change in saved_overrides:
         logging.getLogger("omlx.cli").info(
             "CLI flag changed a saved setting, it also applies to future runs: %s",
@@ -393,13 +480,21 @@ def serve_command(args):
     # normal startup runs ASGI lifespan before binding host/port, which means
     # pinned models can be preloaded before a port conflict is detected.
     bind_hosts = [h.strip() for h in settings.server.host.split(",") if h.strip()]
+    if worker:
+        # The front door owns the client addresses and announces them itself.
+        bind_hosts = []
     # A secondary address such as a VPN IP can be missing until its link is up.
     for h in bind_hosts[1:]:
         if not _is_local_address(h):
             print(f"Warning: skipping {h}, it is not assigned to any local interface")
             bind_hosts.remove(h)
-    tls_enabled = settings.tls.enabled
+    tls_enabled = settings.tls.enabled and not worker
     http_hosts = ["127.0.0.1"] if tls_enabled else bind_hosts
+    if not worker:
+        front_door = _front_door_command(settings, http_hosts, bind_hosts)
+        if front_door:
+            sys.stdout.flush()
+            os.execv(front_door[0], front_door)
     for h in http_hosts:
         print(f"Binding server at http://{bracket_host(h)}:{settings.server.port}")
     # uvicorn does not support "trace" — map to "debug" for its internal logging
@@ -431,7 +526,15 @@ def serve_command(args):
             sockets.append(extra_cfg.bind_socket())
         return config, sockets
 
-    uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)
+    if worker:
+        uvicorn_config, serve_sockets = _bind_worker_socket(
+            args.uds,
+            log_level=uvicorn_level,
+            access_log=show_access_log,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        )
+    else:
+        uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)
     https_config, https_sockets = None, []
     if tls_enabled:
         for h in bind_hosts:
@@ -544,6 +647,7 @@ def serve_command(args):
             scheduler_config=scheduler_config,
             api_key=settings.auth.api_key,
             global_settings=settings,
+            supervisor_pid=args.supervisor_pid if worker else None,
         )
         latest_transformers(settings.base_path).finish_boot()
 
@@ -1501,6 +1605,13 @@ Example directory structure:
         help="Serve the inference and admin APIs without the web UI. "
         "Not saved to settings; same as OMLX_HEADLESS=1",
     )
+    # Worker mode is how the native front door starts this server; `omlx serve`
+    # adds these flags itself when server.front_door is native.
+    serve_parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    serve_parser.add_argument("--uds", type=str, default=None, help=argparse.SUPPRESS)
+    serve_parser.add_argument(
+        "--supervisor-pid", type=int, default=None, help=argparse.SUPPRESS
+    )
 
     # Launch command
     launch_parser = subparsers.add_parser(
@@ -1751,6 +1862,8 @@ Example directory structure:
                     "--memory-guard off cannot be combined with "
                     "--memory-guard-gb (a custom ceiling needs the guard on)"
                 )
+            if args.worker and (args.uds is None or args.supervisor_pid is None):
+                parser.error("--worker requires --uds and --supervisor-pid")
             serve_command(args)
         elif args.command in {"start", "stop", "restart"}:
             sys.exit(lifecycle_command(args))

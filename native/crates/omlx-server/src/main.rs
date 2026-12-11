@@ -1,3 +1,146 @@
 // SPDX-License-Identifier: Apache-2.0
 
-fn main() {}
+use std::ffi::OsString;
+use std::future::pending;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::Parser;
+use nix::sys::signal::Signal;
+use omlx_server::headers::Scheme;
+use omlx_server::proxy::Upstream;
+use omlx_server::routes::BUILTIN;
+use omlx_server::serve::{self, FrontDoor};
+use omlx_server::supervisor::{self, Host};
+use omlx_server::tls;
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::Level;
+
+/// The oMLX front door: owns the listening sockets and forwards to an engine host.
+#[derive(Parser)]
+#[command(name = "omlx-server", version)]
+struct Arguments {
+    /// Serve plain HTTP on HOST:PORT. Repeat for more addresses.
+    #[arg(long, value_name = "HOST:PORT")]
+    listen: Vec<String>,
+    /// Serve HTTPS on HOST:PORT. Repeat for more addresses.
+    #[arg(long, value_name = "HOST:PORT", requires_all = ["tls_cert", "tls_key"])]
+    tls_listen: Vec<String>,
+    /// PEM certificate chain for HTTPS, server certificate first.
+    #[arg(long, value_name = "FILE")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key that matches --tls-cert.
+    #[arg(long, value_name = "FILE")]
+    tls_key: Option<PathBuf>,
+    /// Unix socket of the engine host.
+    #[arg(long, value_name = "PATH")]
+    upstream_uds: PathBuf,
+    /// One of trace, debug, info, warning, error, critical.
+    #[arg(long, default_value = "info")]
+    log_level: String,
+    /// Engine host command to start and supervise. Without it the socket must be served already.
+    #[arg(last = true, value_name = "COMMAND")]
+    host: Vec<OsString>,
+}
+
+fn level(name: &str) -> Level {
+    match name {
+        "trace" => Level::TRACE,
+        "debug" => Level::DEBUG,
+        "warning" => Level::WARN,
+        "error" | "critical" => Level::ERROR,
+        _ => Level::INFO,
+    }
+}
+
+async fn host_exit(host: &mut Option<Host>) -> std::io::Result<ExitStatus> {
+    match host {
+        Some(host) => host.wait().await,
+        None => pending().await,
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let arguments = Arguments::parse();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(level(&arguments.log_level))
+        .init();
+
+    let acceptor = match (&arguments.tls_cert, &arguments.tls_key) {
+        (Some(certificate), Some(key)) => Some(tls::acceptor(certificate, key)?),
+        _ => None,
+    };
+    let mut listeners = Vec::new();
+    for (addresses, scheme) in [
+        (&arguments.listen, Scheme::Http),
+        (&arguments.tls_listen, Scheme::Https),
+    ] {
+        for address in addresses {
+            let listener = serve::bind(address)
+                .await
+                .with_context(|| format!("cannot bind {address}"))?;
+            listeners.push((listener, scheme));
+        }
+    }
+    anyhow::ensure!(
+        !listeners.is_empty(),
+        "give at least one --listen or --tls-listen address"
+    );
+    for (listener, scheme) in &listeners {
+        let address = listener.local_addr()?;
+        match scheme {
+            Scheme::Http => println!("Binding server at http://{address}"),
+            Scheme::Https => println!("Binding HTTPS at https://{address}"),
+        }
+    }
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut host = match arguments.host.is_empty() {
+        true => None,
+        false => Some(Host::spawn(&arguments.host).context("cannot start the engine host")?),
+    };
+    let upstream = Upstream::new(arguments.upstream_uds);
+    let door = Arc::new(FrontDoor::new(upstream.clone(), BUILTIN));
+
+    let mut accepting = Vec::new();
+    let mut ready = Box::pin(supervisor::healthy(&upstream));
+    let mut started = false;
+    loop {
+        let received = tokio::select! {
+            () = &mut ready, if !started => {
+                started = true;
+                for (listener, scheme) in listeners.drain(..) {
+                    let address = listener.local_addr()?;
+                    let tls = match scheme {
+                        Scheme::Http => {
+                            println!("Starting server at http://{address}");
+                            None
+                        }
+                        Scheme::Https => {
+                            println!("Starting HTTPS at https://{address}");
+                            acceptor.clone()
+                        }
+                    };
+                    accepting.push(tokio::spawn(serve::accept(listener, tls, door.clone())));
+                }
+                continue;
+            }
+            status = host_exit(&mut host) => supervisor::exit_like(status?),
+            _ = terminate.recv() => Signal::SIGTERM,
+            _ = interrupt.recv() => Signal::SIGINT,
+        };
+        for task in accepting.drain(..) {
+            task.abort();
+        }
+        listeners.clear();
+        match &host {
+            Some(host) => host.signal(received),
+            None => return Ok(()),
+        }
+    }
+}

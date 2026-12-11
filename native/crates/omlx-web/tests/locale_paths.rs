@@ -10,9 +10,9 @@ const PACKAGE: &str = concat!(
 fn languages_outside_i18n_fall_back_to_english() {
     let renderer = ShellRenderer::new(PACKAGE, StaticVersion::Fixed(1)).unwrap();
     let english = renderer.locale("en");
-    assert_eq!(english.len(), 2515);
+    assert_eq!(english.len(), 2519);
     assert_ne!(renderer.locale("de"), english);
-    assert_eq!(renderer.locale("de").len(), 2515);
+    assert_eq!(renderer.locale("de").len(), 2519);
     for language in ["xx", "../i18n/de", "de/../de", "/etc/passwd", ""] {
         assert_eq!(renderer.locale(language), english, "{language:?}");
     }

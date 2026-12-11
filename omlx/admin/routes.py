@@ -119,6 +119,7 @@ from ..request import live_decode_rate
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
+    FRONT_DOORS,
     SPLASH_ACTIVATIONS,
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
@@ -815,6 +816,7 @@ class GlobalSettingsRequest(BaseModel):
     log_level: str | None = None
     server_aliases: list[str] | None = None
     sse_keepalive_mode: str | None = None
+    front_door: str | None = None  # "python" / "native"; read at server start
     auto_start_on_launch: bool | None = None
     burst_decode_mode: str | None = None  # "off" / "light" / "balanced" / "aggressive"
     preserve_mid_system_cache: bool | None = None
@@ -4901,13 +4903,17 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
 
 
 def _schedule_self_terminate(delay: float = 0.5) -> None:
-    """Schedule ``os.kill(getpid(), SIGTERM)`` on the running loop.
+    """Schedule ``os.kill(server_pid, SIGTERM)`` on the running loop.
 
     Extracted from the restart handler so tests can patch this seam
     instead of mocking ``asyncio.get_running_loop`` globally (which
-    interferes with FastAPI's TestClient portal).
+    interferes with FastAPI's TestClient portal). Behind the front door the
+    server pid is the front door's, which forwards the signal and exits
+    with this process.
     """
-    pid = os.getpid()
+    from ..server import _server_state
+
+    pid = _server_state.server_pid
 
     def _kill() -> None:
         try:
@@ -4926,7 +4932,7 @@ async def restart_server(is_admin: bool = Depends(require_admin)):
     """Trigger a server restart via the menubar supervisor.
 
     The handler does not perform the restart itself — it returns 202 and
-    schedules ``os.kill(os.getpid(), SIGTERM)`` 500ms after the response
+    schedules a SIGTERM to the server pid 500ms after the response
     is queued. The menubar app's ``ServerManager._health_check_loop``
     detects the process exit and respawns the server with a short
     backoff (~5s).
@@ -5182,6 +5188,7 @@ def _global_settings_response(global_settings):
             "log_level": global_settings.server.log_level,
             "server_aliases": list(global_settings.server.server_aliases),
             "sse_keepalive_mode": global_settings.server.sse_keepalive_mode,
+            "front_door": global_settings.server.front_door,
             "auto_start_on_launch": global_settings.server.auto_start_on_launch,
             "burst_decode_mode": global_settings.server.burst_decode_mode,
             "preserve_mid_system_cache": getattr(
@@ -5496,6 +5503,14 @@ async def update_global_settings(
             )
         global_settings.server.sse_keepalive_mode = request.sse_keepalive_mode
         runtime_applied.append("sse_keepalive_mode")
+    if request.front_door is not None:
+        if request.front_door not in FRONT_DOORS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid front_door: {request.front_door} "
+                f"(must be one of {list(FRONT_DOORS)})",
+            )
+        global_settings.server.front_door = request.front_door
     if request.burst_decode_mode is not None:
         if request.burst_decode_mode not in BURST_DECODE_MODES:
             raise HTTPException(

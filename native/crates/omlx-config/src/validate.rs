@@ -203,6 +203,12 @@ impl Settings {
                 server.sse_keepalive_mode.py_str()
             ));
         }
+        if !matches!(server.front_door.as_str(), Some("python" | "native")) {
+            errors.push(format!(
+                "Invalid front_door: {} (must be one of ['python', 'native'])",
+                server.front_door.py_str()
+            ));
+        }
 
         size_check(
             &mut errors,

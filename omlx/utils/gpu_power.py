@@ -168,9 +168,13 @@ class GpuPowerLimiter:
         cap=None,
         release_delay_s: float = 15.0,
         check_interval_s: float = 1.0,
+        owner_pid: int | None = None,
     ) -> None:
         self._cap = cap if cap is not None else _get_agx()
         self._marker = Path(base_path) / MARKER_NAME
+        # A worker behind the front door marks the cap with the front door's
+        # PID, the one a process supervisor knows the server by.
+        self._owner_pid = owner_pid or os.getpid()
         self._release_delay_s = release_delay_s
         self._check_interval_s = check_interval_s
         self._active: Counter[int] = Counter()
@@ -192,7 +196,7 @@ class GpuPowerLimiter:
         except (OSError, ValueError):
             owner = 0
         # The marker holds the owner's PID; a live owner still holds its cap.
-        if owner and owner != os.getpid() and _pid_alive(owner):
+        if owner and owner != self._owner_pid and _pid_alive(owner):
             return
         if self._cap.supported:
             if not self._cap.write_mw(_UNCAPPED_MW):
@@ -281,7 +285,7 @@ class GpuPowerLimiter:
     def _mark(self) -> bool:
         try:
             self._marker.parent.mkdir(parents=True, exist_ok=True)
-            self._marker.write_text(str(os.getpid()))
+            self._marker.write_text(str(self._owner_pid))
         except OSError as e:
             logger.warning(f"Cannot write {self._marker}; not capping GPU power: {e}")
             return False

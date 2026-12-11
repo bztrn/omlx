@@ -60,6 +60,7 @@ pub struct ServerSettings {
     pub max_image_side_length: Value,
     pub gpu_keep_warm_interval: f64,
     pub gpu_keep_warm_idle_window: f64,
+    pub front_door: Value,
 }
 
 impl Default for ServerSettings {
@@ -81,6 +82,7 @@ impl Default for ServerSettings {
             max_image_side_length: Value::Int(2048),
             gpu_keep_warm_interval: 0.5,
             gpu_keep_warm_idle_window: 300.0,
+            front_door: str_value("python"),
         }
     }
 }
@@ -139,6 +141,7 @@ impl ServerSettings {
                 "gpu_keep_warm_idle_window",
                 &get(d, "gpu_keep_warm_idle_window", Value::Float(300.0)),
             )?,
+            front_door: get(d, "front_door", str_value("python")),
         })
     }
 
@@ -173,6 +176,7 @@ impl ServerSettings {
                 "gpu_keep_warm_idle_window",
                 Value::Float(self.gpu_keep_warm_idle_window),
             ),
+            ("front_door", self.front_door.clone()),
         ])
     }
 }
