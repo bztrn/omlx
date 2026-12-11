@@ -1298,6 +1298,7 @@ dependencies = [
  "nix",
  "omlx-config",
  "omlx-ewp",
+ "percent-encoding",
  "pin-project-lite",
  "rcgen",
  "rustls",
