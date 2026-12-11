@@ -132,6 +132,8 @@ pub async fn healthy(upstream: &Upstream) {
 }
 
 /// End this process the way the host ended: with its exit code, or by its signal.
+/// A core-dumping signal is raised too, to mirror the status; on macOS that files a
+/// crash report under omlx-server's name for a crash of the host.
 pub fn exit_like(status: ExitStatus) -> ! {
     if let Some(number) = status.signal()
         && let Ok(signal) = Signal::try_from(number)
