@@ -13,9 +13,7 @@ import logging
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from tool_calls import (  # noqa: E402
+from tests.conformance.extract.tool_calls import (
     CORPUS,
     GOLDEN_ROOT,
     MAX_CHUNKED_CHARS,

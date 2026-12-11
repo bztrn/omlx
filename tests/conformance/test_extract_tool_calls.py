@@ -11,9 +11,14 @@ GOLDENS = ROOT / "tests" / "conformance" / "goldens" / "unit" / UNIT
 
 
 def test_extractor_reproduces_goldens(tmp_path):
-    script = ROOT / "tests" / "conformance" / "extract" / f"{UNIT}.py"
     subprocess.run(
-        [sys.executable, str(script), "--out", str(tmp_path)],
+        [
+            sys.executable,
+            "-m",
+            f"tests.conformance.extract.{UNIT}",
+            "--out",
+            str(tmp_path),
+        ],
         cwd=ROOT,
         check=True,
         capture_output=True,

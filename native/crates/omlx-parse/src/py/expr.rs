@@ -251,6 +251,7 @@ struct Parser {
     toks: Vec<Tok>,
     pos: usize,
     too_deep: bool,
+    unsupported: bool,
 }
 
 // Inputs nesting deeper than these run on a worker thread with `WORKER_STACK`: a debug
@@ -259,7 +260,9 @@ const INLINE_BRACKETS: usize = 8;
 const INLINE_DEPTH: usize = 16;
 const WORKER_STACK: usize = 16 << 20;
 
-fn on_worker<T: Send>(f: impl FnOnce() -> Result<T, PyErr> + Send) -> Result<T, PyErr> {
+fn on_worker<T: Send, E: Send + From<PyErr>>(
+    f: impl FnOnce() -> Result<T, E> + Send,
+) -> Result<T, E> {
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .stack_size(WORKER_STACK)
@@ -271,8 +274,38 @@ fn on_worker<T: Send>(f: impl FnOnce() -> Result<T, PyErr> + Send) -> Result<T, 
     })
 }
 
+/// Why `parse_eval_classified` failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseFailure {
+    /// The parse stopped at Python syntax outside the subset: `lambda`, an
+    /// f-string, a comprehension, `:=`, `await` or `yield`.
+    Unsupported(PyErr),
+    /// Any other failure.
+    Invalid(PyErr),
+}
+
+impl ParseFailure {
+    /// The exception `parse_eval` reports.
+    pub fn into_err(self) -> PyErr {
+        match self {
+            ParseFailure::Unsupported(e) | ParseFailure::Invalid(e) => e,
+        }
+    }
+}
+
+impl From<PyErr> for ParseFailure {
+    fn from(e: PyErr) -> Self {
+        ParseFailure::Invalid(e)
+    }
+}
+
 /// `ast.parse(text, mode="eval").body`; `SyntaxError` on failure.
 pub fn parse_eval(text: &str) -> Result<Expr, PyErr> {
+    parse_eval_classified(text).map_err(ParseFailure::into_err)
+}
+
+/// `parse_eval`, telling syntax outside the subset from any other failure.
+pub fn parse_eval_classified(text: &str) -> Result<Expr, ParseFailure> {
     let (toks, brackets) = tokenize(text)?;
     if brackets <= INLINE_BRACKETS {
         parse_tokens(toks)
@@ -281,38 +314,20 @@ pub fn parse_eval(text: &str) -> Result<Expr, PyErr> {
     }
 }
 
-fn parse_tokens(toks: Vec<Tok>) -> Result<Expr, PyErr> {
+fn parse_tokens(toks: Vec<Tok>) -> Result<Expr, ParseFailure> {
     let mut p = Parser {
         toks,
         pos: 0,
         too_deep: false,
+        unsupported: false,
     };
-    let first = p.expression()?;
-    let body = if p.is_op(",") {
-        let mut items = vec![first];
-        while p.eat_op(",") {
-            if matches!(p.peek(), Tok::Newline | Tok::End) {
-                break;
-            }
-            items.push(p.expression()?);
+    p.body().map_err(|e| {
+        if p.unsupported {
+            ParseFailure::Unsupported(e)
+        } else {
+            ParseFailure::Invalid(e)
         }
-        p.seq(items, Expr::Tuple)
-    } else {
-        first
-    };
-    while matches!(p.peek(), Tok::Newline) {
-        p.pos += 1;
-    }
-    if !matches!(p.peek(), Tok::End) {
-        return Err(syntax("invalid syntax"));
-    }
-    if p.too_deep {
-        return Err(PyErr::new(
-            PyErrKind::RecursionError,
-            "maximum recursion depth exceeded during ast construction",
-        ));
-    }
-    Ok(body.e)
+    })
 }
 
 fn leaf(e: Expr) -> N {
@@ -320,6 +335,35 @@ fn leaf(e: Expr) -> N {
 }
 
 impl Parser {
+    fn body(&mut self) -> Result<Expr, PyErr> {
+        let first = self.expression()?;
+        let body = if self.is_op(",") {
+            let mut items = vec![first];
+            while self.eat_op(",") {
+                if matches!(self.peek(), Tok::Newline | Tok::End) {
+                    break;
+                }
+                items.push(self.expression()?);
+            }
+            self.seq(items, Expr::Tuple)
+        } else {
+            first
+        };
+        while matches!(self.peek(), Tok::Newline) {
+            self.pos += 1;
+        }
+        if !matches!(self.peek(), Tok::End) {
+            return Err(syntax("invalid syntax"));
+        }
+        if self.too_deep {
+            return Err(PyErr::new(
+                PyErrKind::RecursionError,
+                "maximum recursion depth exceeded during ast construction",
+            ));
+        }
+        Ok(body.e)
+    }
+
     fn peek(&self) -> &Tok {
         self.peek_at(0)
     }
@@ -366,6 +410,29 @@ impl Parser {
         }
     }
 
+    fn unsupported(&mut self, what: &str) -> PyErr {
+        self.unsupported = true;
+        syntax(format!("{what} is not supported"))
+    }
+
+    // A comprehension clause after the first element inside brackets.
+    fn reject_comprehension(&mut self) -> Result<(), PyErr> {
+        let async_for =
+            self.is_kw("async") && matches!(self.peek_at(1), Tok::Name(n) if n == "for");
+        if self.is_kw("for") || async_for {
+            return Err(self.unsupported("comprehension"));
+        }
+        Ok(())
+    }
+
+    // `NAME :=` where a named expression may stand.
+    fn reject_walrus(&mut self, target: &N) -> Result<(), PyErr> {
+        if self.is_op(":=") && matches!(target.e, Expr::Name(_)) {
+            return Err(self.unsupported("':='"));
+        }
+        Ok(())
+    }
+
     // Wraps a node built from children of depth `child`; past the limit the
     // tree is replaced by a leaf and the parse reports RecursionError at the end.
     fn node(&mut self, e: Expr, child: u32) -> N {
@@ -385,6 +452,9 @@ impl Parser {
     fn expression(&mut self) -> Result<N, PyErr> {
         let mut pending: Vec<(N, N)> = Vec::new();
         let last = loop {
+            if self.is_kw("lambda") {
+                return Err(self.unsupported("lambda"));
+            }
             let body = self.disjunction()?;
             if !self.eat_kw("if") {
                 break body;
@@ -561,6 +631,9 @@ impl Parser {
     }
 
     fn primary(&mut self) -> Result<N, PyErr> {
+        if self.is_kw("await") {
+            return Err(self.unsupported("await"));
+        }
         let mut acc = self.atom()?;
         loop {
             if self.eat_op(".") {
@@ -616,6 +689,10 @@ impl Parser {
                 keywords.push((Some(name), value));
             } else {
                 let value = self.expression()?;
+                self.reject_walrus(&value)?;
+                if args.is_empty() && keywords.is_empty() {
+                    self.reject_comprehension()?;
+                }
                 if seen_keyword || seen_double_star {
                     return Err(syntax("positional argument follows keyword argument"));
                 }
@@ -662,6 +739,9 @@ impl Parser {
             return Ok((self.node(Expr::Starred(Box::new(value.e)), d), true));
         }
         let lower = self.opt_expression()?;
+        if let Some(target) = &lower {
+            self.reject_walrus(target)?;
+        }
         if !self.eat_op(":") {
             return lower
                 .map(|n| (n, false))
@@ -705,7 +785,9 @@ impl Parser {
             let d = value.d;
             return Ok((self.node(Expr::Starred(Box::new(value.e)), d), true));
         }
-        Ok((self.expression()?, false))
+        let value = self.expression()?;
+        self.reject_walrus(&value)?;
+        Ok((value, false))
     }
 
     fn star_items(&mut self, first: N, close: &str) -> Result<Vec<N>, PyErr> {
@@ -745,7 +827,10 @@ impl Parser {
                 if self.eat_op("]") {
                     return Ok(self.node(Expr::List(Vec::new()), 0));
                 }
-                let first = self.star_item()?.0;
+                let (first, starred) = self.star_item()?;
+                if !starred {
+                    self.reject_comprehension()?;
+                }
                 let items = self.star_items(first, "]")?;
                 self.seq(items, Expr::List)
             }
@@ -795,7 +880,13 @@ impl Parser {
         if self.eat_op(")") {
             return Ok(self.node(Expr::Tuple(Vec::new()), 0));
         }
+        if self.is_kw("yield") {
+            return Err(self.unsupported("yield"));
+        }
         let (first, starred) = self.star_item()?;
+        if !starred {
+            self.reject_comprehension()?;
+        }
         if self.eat_op(")") {
             if starred {
                 return Err(syntax("cannot use starred expression here"));
@@ -820,7 +911,11 @@ impl Parser {
         let (first, starred) = self.star_item()?;
         if !starred && self.eat_op(":") {
             let value = self.expression()?;
+            self.reject_comprehension()?;
             return self.dict_items(Some(first), value);
+        }
+        if !starred {
+            self.reject_comprehension()?;
         }
         let items = self.star_items(first, "}")?;
         Ok(self.seq(items, Expr::Set))
@@ -886,10 +981,10 @@ fn convert_signed_num(e: &Expr) -> Result<PyValue, PyErr> {
     match e {
         Expr::UnaryOp(op @ (UnaryOp::Pos | UnaryOp::Neg), operand) => {
             let v = convert_num(operand)?;
-            Ok(match (op, v) {
-                (UnaryOp::Neg, PyValue::Int(i)) => PyValue::Int(negate_int(&i)),
+            Ok(match (op, &v) {
+                (UnaryOp::Neg, PyValue::Int(i)) => PyValue::Int(negate_int(i)),
                 (UnaryOp::Neg, PyValue::Float(x)) => PyValue::Float(-x),
-                (_, v) => v,
+                _ => v,
             })
         }
         _ => convert_num(e),

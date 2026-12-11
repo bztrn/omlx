@@ -10,6 +10,7 @@ extractors import.
 
 import argparse
 import builtins
+import contextlib
 import inspect
 import json
 import logging
@@ -20,11 +21,9 @@ import threading
 import types
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+import pytest
 
-import pytest  # noqa: E402
+ROOT = Path(__file__).resolve().parents[3]
 
 GOLDEN_ROOT = ROOT / "tests" / "conformance" / "goldens" / "unit"
 MAX_RECORD_BYTES = 16384
@@ -115,6 +114,20 @@ def depth():
     return getattr(_state, "depth", 0)
 
 
+def describe_tools(tools):
+    """``tools`` as an external parser received it: ``None``, or its type name and
+    the 64-bit FNV-1a digest of its canonical wire JSON."""
+    if tools is None:
+        return None
+    canonical = json.dumps(
+        enc(tools), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    digest = 0xCBF29CE484222325
+    for byte in canonical.encode("utf-8"):
+        digest = ((digest ^ byte) * 0x100000001B3) % 2**64
+    return f"{type(tools).__name__}:{digest:016x}"
+
+
 class Replay:
     """External parser that answers from a transcript, in call order."""
 
@@ -128,7 +141,7 @@ class Replay:
             raise UnsupportedError("transcript exhausted")
         entry = self.entries[self.index]
         self.index += 1
-        if entry["text"] != text:
+        if entry["text"] != text or entry["tools"] != describe_tools(tools):
             raise UnsupportedError("transcript mismatch")
         if "raises" in entry:
             raise _RAISE[entry["raises"]]("replayed")
@@ -144,12 +157,13 @@ class Logged:
         self.__module__ = getattr(inner, "__module__", None)
 
     def __call__(self, text, tools=None):
+        entry = {"text": text, "tools": describe_tools(tools)}
         try:
             result = self.inner(text, tools)
         except Exception as exc:
-            self.log.append({"text": text, "raises": error_name(exc)})
+            self.log.append({**entry, "raises": error_name(exc)})
             raise
-        self.log.append({"text": text, "result": enc(result)})
+        self.log.append({**entry, "result": enc(result)})
         return result
 
 
@@ -214,12 +228,13 @@ class K2Hook:
         real = self.real
 
         def logged(text, tools=None):
+            entry = {"text": text, "tools": describe_tools(tools)}
             try:
                 cleaned, calls = real(text, tools)
             except Exception as exc:
-                log.append({"text": text, "raises": error_name(exc)})
+                log.append({**entry, "raises": error_name(exc)})
                 raise
-            log.append({"text": text, "result": enc([cleaned, calls])})
+            log.append({**entry, "result": enc([cleaned, calls])})
             return cleaned, calls
 
         self.module.parse_tool_groups = logged
@@ -317,6 +332,81 @@ FUNCS = [
     "_serialize_tool_call_arguments",
     "_wrap_naked_function_calls",
     "_remap_tool_call_names",
+]
+
+
+def _qwen_recovery(schema, value):
+    """A recovered qwen call (outer close missing) for tool ``f`` with ``schema``."""
+    return (
+        "parse_qwen_tool_calls",
+        {
+            "text": f"<tool_call><function=f><parameter=v>{value}</parameter></function>",
+            "tokenizer": None,
+            "tools": [
+                {"type": "function", "function": {"name": "f", "parameters": schema}}
+            ],
+            "finish_reason": "stop",
+        },
+    )
+
+
+def _string_param(spec, meta=None):
+    schema = {"type": "object", "properties": {"v": {"type": "string", **spec}}}
+    return schema if meta is None else {"$schema": meta, **schema}
+
+
+DRAFT7 = "http://json-schema.org/draft-07/schema#"
+DRAFT7_HTTPS = "https://json-schema.org/draft-07/schema#"
+REF_WITH_SIBLING = {
+    "type": "object",
+    "definitions": {"s": {"type": "string"}},
+    "properties": {"v": {"$ref": "#/definitions/s", "maxLength": 2}},
+}
+
+
+def _hermes(body, fn="_parse_hermes_tool_calls"):
+    """A Hermes envelope holding ``body`` between two words of prose."""
+    text = f"Hi <|tool_call_start|>{body}<|tool_call_end|> bye"
+    if fn == "parse_tool_calls":
+        return fn, {"text": text, "tokenizer": None, "tools": None}
+    return fn, {"text": text}
+
+
+# Inputs no corpus test feeds: how a recovered call is checked against its
+# schema, Hermes keyword values outside the literal subset, and Hermes lists
+# with an element ast.parse rejects.
+EXTRA_CALLS = [
+    _hermes("[write(a=lambda: 1), get_weather(city='\u30d1\u30ea')]"),
+    _hermes("[write(a=f'ls {d}'), get_weather(city='x')]"),
+    _hermes("[write(a=[x for x in y]), get_weather(city='x')]"),
+    _hermes("write(a=(yield))"),
+    _hermes("[f(a=(n := 3)), g(b=await x)]"),
+    _hermes("[f(lambda: 1, b=2)]"),
+    _hermes("[write(a=[x for x in y]), get_weather(city='x')]", "parse_tool_calls"),
+    _hermes("[f(a=1 +), g(b=2)]"),
+    _hermes("[f(x)\u00e9, g(a=1)]"),
+    _hermes("[f(a=lambda x, y: x + y), g(b=2)]"),
+    _hermes("[f(a=lambda: 1), g(b=1 +)]"),
+    _hermes("[f(a=f'{x}'), g(b=2), h(c=1,, d=2)]"),
+    _qwen_recovery(_string_param({"format": "email"}, DRAFT7), "not-an-email"),
+    _qwen_recovery(
+        _string_param(
+            {"format": "date-time"}, "http://json-schema.org/draft-04/schema#"
+        ),
+        "nope",
+    ),
+    _qwen_recovery(_string_param({"maxLength": 2}, DRAFT7), "abc"),
+    _qwen_recovery(_string_param({"maxLength": 2}, "https://example.com/meta"), "abc"),
+    _qwen_recovery(_string_param({"format": "uri"}, "https://example.com/meta"), "x y"),
+    _qwen_recovery(_string_param({"maxLength": 2}, None), "a"),
+    _qwen_recovery({"$schema": DRAFT7, **REF_WITH_SIBLING}, "abc"),
+    _qwen_recovery({"$schema": DRAFT7_HTTPS, **REF_WITH_SIBLING}, "abc"),
+    _qwen_recovery(_string_param({"pattern": r"^\d+$"}), "\u0661\u0662\u0663"),
+    _qwen_recovery(_string_param({"pattern": r"^\w+$"}), "h\u00e9llo"),
+    _qwen_recovery(_string_param({"pattern": r"^(?P<n>a)(?P=n)$"}), "aa"),
+    _qwen_recovery(_string_param({"pattern": r"^(?=.*\d)[a-z0-9]+$"}), "abc"),
+    _qwen_recovery(_string_param({"pattern": r"^[a-z]+\Z"}), "abc"),
+    _qwen_recovery({"$schema": None, **_string_param({"maxLength": 2})}, "a"),
 ]
 
 
@@ -426,6 +516,13 @@ def record_tool_calls():
             setattr(tc, name, originals[name])
 
     run_corpus(CORPUS, install, uninstall)
+    install()
+    try:
+        for name, kwargs in EXTRA_CALLS:
+            with contextlib.suppress(Exception):
+                getattr(tc, name)(**kwargs)
+    finally:
+        uninstall()
     logging.disable(logging.CRITICAL)
 
     out = []

@@ -12,6 +12,7 @@ const STRING_TYPES: [&str; 6] = ["string", "str", "text", "varchar", "char", "en
 const BOOL_TYPES: [&str; 3] = ["boolean", "bool", "binary"];
 const CONTAINER_TYPES: [&str; 3] = ["object", "array", "arr"];
 const INT_PREFIXES: [&str; 5] = ["int", "uint", "long", "short", "unsigned"];
+static NONE: PyValue = PyValue::None;
 const ARRAY_NAMES: [&str; 3] = ["array", "arr", "list"];
 
 /// Serializes parser output to a JSON-object arguments string; non-objects become `"{}"`.
@@ -160,8 +161,8 @@ fn merge_json_fragments(val: &str, spec: &PyValue) -> Option<Vec<PyValue>> {
         return Some(
             fragments
                 .into_iter()
-                .flat_map(|f| match f {
-                    PyValue::List(items) => items,
+                .flat_map(|mut f| match &mut f {
+                    PyValue::List(items) => std::mem::take(items),
                     _ => Vec::new(),
                 })
                 .collect(),
@@ -298,7 +299,7 @@ pub fn coerce_param_value(val: &str, key: &str, props: &PyDict, _func_name: &str
         }
         return decoded;
     };
-    let spec = spec.unwrap_or(&PyValue::None);
+    let spec = spec.unwrap_or(&NONE);
     if py_strip(val).to_lowercase() == "null" {
         return PyValue::None;
     }
@@ -336,25 +337,30 @@ pub fn coerce_param_value(val: &str, key: &str, props: &PyDict, _func_name: &str
     }
     let is_container = is_container_type(&ptype);
     if let Ok(decoded) = loads(val, false) {
-        return match decoded {
-            PyValue::Str(s) if is_container => merge_or(&s, spec, PyValue::Str(s.clone())),
-            other => other,
+        return match &decoded {
+            PyValue::Str(s) if is_container => merge_or(s, spec, PyValue::Str(s.clone())),
+            _ => decoded,
         };
     }
-    match literal_eval(val) {
-        Ok(v @ (PyValue::Dict(_) | PyValue::List(_))) => return v,
-        Ok(PyValue::Tuple(items)) => return PyValue::List(items),
-        _ => {}
+    if let Ok(mut v) = literal_eval(val) {
+        if let PyValue::Tuple(items) = &mut v {
+            return PyValue::List(std::mem::take(items));
+        }
+        if matches!(v, PyValue::Dict(_) | PyValue::List(_)) {
+            return v;
+        }
     }
     if is_container {
         if let Some(merged) = merge_json_fragments(val, spec) {
             return PyValue::List(merged);
         }
         // A repaired JSON `null` is indistinguishable from failure in Python.
-        match repair_json_value(val) {
-            Some(PyValue::Str(s)) => return merge_or(&s, spec, PyValue::Str(s.clone())),
-            Some(PyValue::None) | None => {}
-            Some(other) => return other,
+        if let Some(repaired) = repair_json_value(val) {
+            match &repaired {
+                PyValue::Str(s) => return merge_or(s, spec, PyValue::Str(s.clone())),
+                PyValue::None => {}
+                _ => return repaired,
+            }
         }
     }
     raw()

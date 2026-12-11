@@ -9,8 +9,8 @@ use omlx_parse::tools::coerce::{
 use serde_json::{Value, json};
 
 fn props(rec: &Value) -> omlx_parse::py::PyDict {
-    match from_wire(arg(rec, "props")) {
-        PyValue::Dict(d) => d,
+    match &mut from_wire(arg(rec, "props")) {
+        PyValue::Dict(d) => std::mem::take(d),
         other => panic!("props is a dict, got {other:?}"),
     }
 }
@@ -45,13 +45,13 @@ fn repair_json_value_goldens() {
 
 #[test]
 fn coerce_numbers_like_python() {
-    let props = match from_wire(&json!({
+    let props = match &mut from_wire(&json!({
         "n": {"type": "number"},
         "i": {"type": "integer"},
         "s": {"type": "string"},
         "u": {"type": ["integer", "null"]}
     })) {
-        PyValue::Dict(d) => d,
+        PyValue::Dict(d) => std::mem::take(d),
         _ => unreachable!(),
     };
     let cases = [

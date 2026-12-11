@@ -13,9 +13,11 @@ use super::spans::{
     repair_parameter_open_tags, strip_marker_spans,
 };
 use super::{ParseResult, ToolCall, extract_tool_names};
-use crate::py::expr::{Expr, literal_eval_expr, parse_eval, unparse};
+use crate::py::expr::{
+    Expr, ParseFailure, literal_eval_expr, parse_eval, parse_eval_classified, unparse,
+};
 use crate::py::json::loads;
-use crate::py::text::{RE_SPACE, is_space, is_word, py_strip};
+use crate::py::text::{RE_SPACE, RE_WORD, is_space, is_word, py_lstrip, py_strip};
 use crate::py::{PyDict, PyErrKind, PyValue};
 
 const XML_START: &str = "<tool_call>";
@@ -52,16 +54,15 @@ fn build_from_value(name: &PyValue, arguments: &PyValue) -> Option<ToolCall> {
 
 // `name` and `arguments` of a decoded JSON object, `None` for any other value.
 fn json_name_and_arguments(content: &str, strict: bool) -> Option<(PyValue, PyValue)> {
-    let PyValue::Dict(parsed) = loads(content, strict).ok()? else {
+    let mut decoded = loads(content, strict).ok()?;
+    let PyValue::Dict(parsed) = &mut decoded else {
         return None;
     };
     let name = parsed
-        .get_str("name")
-        .cloned()
+        .take_str("name")
         .unwrap_or_else(|| PyValue::Str(String::new()));
     let arguments = parsed
-        .get_str("arguments")
-        .cloned()
+        .take_str("arguments")
         .unwrap_or_else(|| PyValue::Dict(PyDict::new()));
     Some((name, arguments))
 }
@@ -342,28 +343,302 @@ pub fn parse_attribute_function_tool_calls(
     (py_strip(&cleaned).to_owned(), Some(tool_calls))
 }
 
+fn hermes_func_name(func: &Expr) -> Option<String> {
+    match func {
+        Expr::Name(id) => Some(id.clone()),
+        attr @ Expr::Attribute(..) => unparse(attr).ok(),
+        _ => None,
+    }
+}
+
+// `ast.literal_eval(value)`, else the unparsed source; `None` when neither works.
+fn hermes_value(value: &Expr) -> Option<PyValue> {
+    match literal_eval_expr(value) {
+        Ok(value) => Some(value),
+        Err(_) => unparse(value).ok().map(PyValue::Str),
+    }
+}
+
 // One Hermes `Call` candidate; `None` when it is not a usable call.
 fn hermes_call(call: &Expr) -> Option<ToolCall> {
     let Expr::Call { func, keywords, .. } = call else {
         return None;
     };
-    let func_name = match &**func {
-        Expr::Name(id) => id.clone(),
-        attr @ Expr::Attribute(..) => unparse(attr).ok()?,
-        _ => return None,
-    };
+    let func_name = hermes_func_name(func)?;
     let mut arguments = PyDict::new();
     for kw in keywords {
         let Some(key) = &kw.arg else {
             continue;
         };
-        let value = match literal_eval_expr(&kw.value) {
-            Ok(value) => value,
-            Err(_) => PyValue::Str(unparse(&kw.value).ok()?),
+        set_arg(&mut arguments, key, hermes_value(&kw.value)?);
+    }
+    build_tool_call(&func_name, &PyValue::Dict(arguments))
+}
+
+fn blank(out: &mut String, s: &str) {
+    out.extend(std::iter::repeat_n(' ', s.len()));
+}
+
+// Python source with string bodies and comments blanked to spaces, so byte
+// offsets are kept and only code is left for bracket and comma scanning; `None`
+// for an unterminated string.
+fn mask_python_strings(src: &str) -> Option<String> {
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while let Some(c) = src[i..].chars().next() {
+        if c == '#' {
+            let end = find_from(src, "\n", i).unwrap_or(src.len());
+            blank(&mut out, &src[i..end]);
+            i = end;
+            continue;
+        }
+        if c != '\'' && c != '"' {
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        let triple: String = [c; 3].iter().collect();
+        let delim = if src[i..].starts_with(&triple) {
+            &src[i..i + 3]
+        } else {
+            &src[i..i + 1]
+        };
+        let body_start = i + delim.len();
+        let mut j = body_start;
+        while !src[j..].starts_with(delim) {
+            let ch = src[j..].chars().next()?;
+            if ch == '\n' && delim.len() == 1 {
+                return None;
+            }
+            j += ch.len_utf8();
+            if ch == '\\' {
+                j += src[j..].chars().next()?.len_utf8();
+            }
+        }
+        out.push_str(delim);
+        blank(&mut out, &src[body_start..j]);
+        out.push_str(delim);
+        i = j + delim.len();
+    }
+    Some(out)
+}
+
+// Byte ranges of the comma-separated items at bracket depth 0 of masked
+// source, where the commas of a lambda's parameter list do not separate; `None`
+// when its brackets do not balance.
+fn split_top_level(masked: &str) -> Option<Vec<(usize, usize)>> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut lambda_params = false;
+    let mut prev_word = false;
+    let mut items = Vec::new();
+    for (i, c) in masked.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.checked_sub(1)?,
+            ':' if depth == 0 => lambda_params = false,
+            ',' if depth == 0 && !lambda_params => {
+                items.push((start, i));
+                start = i + 1;
+            }
+            'l' if depth == 0 && !prev_word && masked[i..].starts_with("lambda") => {
+                lambda_params |= !masked[i + "lambda".len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_word);
+            }
+            _ => {}
+        }
+        prev_word = is_word(c);
+    }
+    (depth == 0).then(|| {
+        items.push((start, masked.len()));
+        items
+    })
+}
+
+// `NAME =` at the start of a masked argument, `NAME ==` included; group 1 is
+// the name.
+static HERMES_KEYWORD_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(&format!(r"^([\p{{L}}_]{RE_WORD}*){RE_SPACE}*=")).ok());
+
+// `masked[start..end]` without surrounding whitespace, as a byte range. Masked
+// text is `src` with string bodies and comments blanked to as many ASCII
+// spaces, so bounds on char boundaries of `src` stay on them when stripped.
+fn strip_bounds(masked: &str, start: usize, end: usize) -> (usize, usize) {
+    let item = &masked[start..end];
+    let lead = item.len() - py_lstrip(item).len();
+    (start + lead, start + lead + py_strip(item).len())
+}
+
+// Part of a Hermes payload that `ast.parse` rejects, so Python keeps no call
+// from the whole payload.
+struct NotPython;
+
+// The expression of `src`, `None` when it is valid Python outside the subset.
+fn parse_in_payload(src: &str) -> Result<Option<Expr>, NotPython> {
+    match parse_eval_classified(src) {
+        Ok(expr) => Ok(Some(expr)),
+        Err(ParseFailure::Unsupported(_)) => Ok(None),
+        Err(ParseFailure::Invalid(_)) => Err(NotPython),
+    }
+}
+
+// A Hermes call `name(args)` whose arguments use syntax outside the expression
+// subset: such keyword values keep their source text, where Python stores
+// `ast.unparse` of them. `Ok(None)` when it is not a usable call.
+fn hermes_call_from_source(src: &str) -> Result<Option<ToolCall>, NotPython> {
+    let masked = mask_python_strings(src).ok_or(NotPython)?;
+    let Some(open) = masked.find('(') else {
+        return Ok(None);
+    };
+    if !masked.ends_with(')') {
+        return Ok(None);
+    }
+    let close = masked.len() - 1;
+    // The element parse stopped at an unsupported construct, never at an
+    // error before it, so a callee text that does not parse is not a name.
+    let Some(func_name) = parse_eval_classified(&src[..open])
+        .ok()
+        .as_ref()
+        .and_then(hermes_func_name)
+    else {
+        return Ok(None);
+    };
+    let Some(items) = split_top_level(&masked[open + 1..close]) else {
+        return Ok(None);
+    };
+    let last = items.len() - 1;
+    let sole = items.len() == 1;
+    let mut seen_keyword = false;
+    let mut seen_double_star = false;
+    let mut arguments = PyDict::new();
+    for (index, (start, end)) in items.into_iter().enumerate() {
+        let (start, end) = strip_bounds(&masked, open + 1 + start, open + 1 + end);
+        if start == end {
+            if index == last {
+                continue;
+            }
+            return Err(NotPython);
+        }
+        let item = &masked[start..end];
+        let keyword = HERMES_KEYWORD_RE
+            .as_ref()
+            .and_then(|re| re.captures(item))
+            .filter(|c| !item[c[0].len()..].starts_with('='));
+        let Some(keyword) = keyword else {
+            let stars = if item.starts_with("**") {
+                2
+            } else {
+                usize::from(item.starts_with('*'))
+            };
+            let misplaced = match stars {
+                0 => seen_keyword || seen_double_star,
+                1 => seen_double_star,
+                _ => false,
+            };
+            seen_double_star |= stars == 2;
+            if misplaced {
+                return Err(NotPython);
+            }
+            let (value_start, value_end) = strip_bounds(&masked, start + stars, end);
+            let value_src = &src[value_start..value_end];
+            if stars == 0 && sole {
+                // A sole argument may be a bare generator, which parses as
+                // the comprehension of a one-element list.
+                parse_in_payload(&format!("[{value_src}]"))?;
+            } else if stars > 0 || !named_expression(value_src)? {
+                parse_in_payload(value_src)?;
+            }
+            continue;
+        };
+        let key = &keyword[1];
+        if !matches!(parse_in_payload(key)?, Some(Expr::Name(_))) {
+            return Err(NotPython);
+        }
+        seen_keyword = true;
+        let (value_start, value_end) = strip_bounds(&masked, start + keyword[0].len(), end);
+        let value_src = &src[value_start..value_end];
+        let value = match parse_in_payload(value_src)? {
+            Some(expr) => match hermes_value(&expr) {
+                Some(value) => value,
+                None => return Ok(None),
+            },
+            None => PyValue::Str(value_src.to_owned()),
         };
         set_arg(&mut arguments, key, value);
     }
-    build_tool_call(&func_name, &PyValue::Dict(arguments))
+    Ok(build_tool_call(&func_name, &PyValue::Dict(arguments)))
+}
+
+// One element of a Hermes payload: parsed as an expression, else as a call
+// whose arguments may use syntax outside the subset.
+fn hermes_element(src: &str) -> Result<Option<ToolCall>, NotPython> {
+    match parse_eval_classified(src) {
+        Ok(expr) => Ok(hermes_call(&expr)),
+        Err(ParseFailure::Unsupported(_)) => hermes_call_from_source(src),
+        Err(ParseFailure::Invalid(_)) => Err(NotPython),
+    }
+}
+
+// Whether `src` is a `NAME := value` named expression, checking the value.
+fn named_expression(src: &str) -> Result<bool, NotPython> {
+    let Some((target, value)) = src.split_once(":=") else {
+        return Ok(false);
+    };
+    if !matches!(parse_eval(target), Ok(Expr::Name(_))) {
+        return Ok(false);
+    }
+    parse_in_payload(py_lstrip(value))?;
+    Ok(true)
+}
+
+// One item of a `[...]` payload, where `*value` and `NAME := value` are
+// elements that are not calls.
+fn hermes_list_element(src: &str) -> Result<Option<ToolCall>, NotPython> {
+    if let Some(value) = src.strip_prefix('*') {
+        parse_in_payload(py_lstrip(value))?;
+        return Ok(None);
+    }
+    if named_expression(src)? {
+        return Ok(None);
+    }
+    hermes_element(src)
+}
+
+// The calls of a payload that stopped parsing at syntax outside the subset:
+// each element of a `[...]` list on its own, so such an element keeps its
+// call; an element that is not Python drops every call, as in Python.
+fn hermes_fallback(content: &str) -> Vec<ToolCall> {
+    let Some(masked) = mask_python_strings(content) else {
+        return Vec::new();
+    };
+    let inner = masked
+        .strip_prefix('[')
+        .and_then(|m| m.strip_suffix(']'))
+        .and_then(split_top_level);
+    let calls: Result<Vec<Option<ToolCall>>, NotPython> = match inner {
+        Some(items) => {
+            let last = items.len() - 1;
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(index, (start, end))| {
+                    let (start, end) = strip_bounds(&masked, start + 1, end + 1);
+                    match (start == end, index == last) {
+                        (true, true) => Ok(None),
+                        (true, false) => Err(NotPython),
+                        (false, _) => hermes_list_element(&content[start..end]),
+                    }
+                })
+                .collect()
+        }
+        None => hermes_element(content).map(|call| vec![call]),
+    };
+    calls.map_or_else(
+        |NotPython| Vec::new(),
+        |calls| calls.into_iter().flatten().collect(),
+    )
 }
 
 /// `_parse_hermes_tool_calls`: `<|tool_call_start|>` payloads holding a JSON
@@ -378,12 +653,11 @@ pub fn parse_hermes_tool_calls(text: &str) -> ParseResult {
             tool_calls.extend(build_from_value(&name, &arguments));
             continue;
         }
-        let Ok(body) = parse_eval(content) else {
-            continue;
-        };
-        match &body {
-            Expr::List(elts) => tool_calls.extend(elts.iter().filter_map(hermes_call)),
-            other => tool_calls.extend(hermes_call(other)),
+        match &parse_eval_classified(content) {
+            Ok(Expr::List(elts)) => tool_calls.extend(elts.iter().filter_map(hermes_call)),
+            Ok(other) => tool_calls.extend(hermes_call(other)),
+            Err(ParseFailure::Unsupported(_)) => tool_calls.extend(hermes_fallback(content)),
+            Err(ParseFailure::Invalid(_)) => {}
         }
     }
     if tool_calls.is_empty() {

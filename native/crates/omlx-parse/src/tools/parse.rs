@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+use jsonschema::{Draft, PatternOptions, PatternSyntax};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 
@@ -17,8 +18,8 @@ use super::dialects::{
 };
 use super::gemma4::{parse_gemma4_tool_call_fallback, parse_k2_tool_calls, remap_tool_call_names};
 use super::spans::{
-    AttrOpen, XML_FUNCTION_OPEN, attr_element_open_search, attr_function_open_at,
-    find_attr_function_span, find_marker_span_end, iter_xml_parameters, marker_payloads,
+    AttrOpen, SuffixChars, XML_FUNCTION_OPEN, attr_element_open_search, attr_function_open_at,
+    find_attr_function_span, find_marker_span_end_with, iter_xml_parameters, marker_payloads,
     naked_function_end, repair_parameter_open_tags, skip_ws, strip_marker_spans,
     wrap_naked_function_calls,
 };
@@ -43,6 +44,7 @@ const QWEN3_CODER_MODULES: [&str; 2] = [
     "mlx_vlm.tools.parsers.qwen3_coder",
 ];
 const VALIDATION_STACK: usize = 64 * 1024 * 1024;
+static NONE: PyValue = PyValue::None;
 
 static QWEN_OPEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"<tool_call>|<function=[^\s\x1c-\x1f>]+>").ok());
@@ -256,10 +258,10 @@ fn parse_tool_calls_impl(
     (cleaned, calls)
 }
 
-fn call_items(parsed: PyValue) -> Vec<PyValue> {
-    match parsed {
-        PyValue::List(items) => items,
-        other => vec![other],
+fn call_items(mut parsed: PyValue) -> Vec<PyValue> {
+    match &mut parsed {
+        PyValue::List(items) => std::mem::take(items),
+        _ => vec![parsed],
     }
 }
 
@@ -276,13 +278,13 @@ fn recoerce_qwen_arguments(
         let Some(PyValue::Dict(spec)) = props.get_str(&key) else {
             continue;
         };
-        let value = arguments.get_str(&key).cloned().unwrap_or(PyValue::None);
+        let value = arguments.get_str(&key).unwrap_or(&NONE);
         let declared = spec.get_str("type");
         let union_mismatch = match declared {
-            Some(PyValue::List(types)) => matches_union_type(&value, types) == Some(false),
+            Some(PyValue::List(types)) => matches_union_type(value, types) == Some(false),
             Some(_) => false,
             None => union_keyword_types(spec)
-                .is_some_and(|types| matches_union_type(&value, &types) == Some(false)),
+                .is_some_and(|types| matches_union_type(value, &types) == Some(false)),
         };
         let is_str = matches!(value, PyValue::Str(_));
         let untyped_string = declared.is_none() && is_str;
@@ -309,17 +311,13 @@ fn native_calls(
     out: &mut Vec<ToolCall>,
 ) -> Result<(), ()> {
     let parsed = external.native(py_strip(payload), tools).map_err(|_| ())?;
-    for item in call_items(parsed) {
-        let PyValue::Dict(item) = item else {
+    for mut item in call_items(parsed) {
+        let PyValue::Dict(item) = &mut item else {
             return Err(());
         };
-        let name = item
-            .get_str("name")
-            .cloned()
-            .unwrap_or(PyValue::Str(String::new()));
+        let name = item.take_str("name").unwrap_or(PyValue::Str(String::new()));
         let mut arguments = item
-            .get_str("arguments")
-            .cloned()
+            .take_str("arguments")
             .unwrap_or(PyValue::Dict(PyDict::new()));
         if qwen3_coder && let PyValue::Dict(args) = &mut arguments {
             recoerce_qwen_arguments(payload, name.as_str().unwrap_or(""), args, tools);
@@ -534,18 +532,50 @@ fn to_json(value: &PyValue, depth: usize) -> Option<Value> {
     })
 }
 
-// `jsonschema.validate(instance, schema)` succeeds. Conversion, validation and
-// drop recurse over the values, so they run on a thread with a larger stack.
-fn schema_valid(instance: &PyValue, schema: &PyValue) -> bool {
+// The draft Python's `validator_for` picks: its known `$schema` URIs, with an
+// empty fragment dropped, and the latest draft for anything else. Draft 3 has no
+// counterpart in the crate and maps to draft 4.
+fn python_draft(schema: &Value) -> Draft {
+    let Some(uri) = schema.get("$schema").and_then(Value::as_str) else {
+        return Draft::Draft202012;
+    };
+    match uri.strip_suffix('#').unwrap_or(uri) {
+        "http://json-schema.org/draft-03/schema" | "http://json-schema.org/draft-04/schema" => {
+            Draft::Draft4
+        }
+        "http://json-schema.org/draft-06/schema" => Draft::Draft6,
+        "http://json-schema.org/draft-07/schema" => Draft::Draft7,
+        "https://json-schema.org/draft/2019-09/schema" => Draft::Draft201909,
+        _ => Draft::Draft202012,
+    }
+}
+
+// `jsonschema.validate(json.loads(arguments), schema)` succeeds. Python passes
+// no format checker, so `format` is never asserted, and `pattern` runs through
+// `re.search`, whose syntax and Unicode classes fancy-regex shares more closely
+// than the crate's ECMA-262 translation. Decoding, conversion, validation and
+// drop of the instance all run on a thread with a larger stack, since
+// conversion and validation recurse over the decoded value.
+fn schema_valid(arguments: &str, schema: &PyValue) -> bool {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(VALIDATION_STACK)
             .spawn_scoped(scope, || {
-                let (Some(instance), Some(schema)) = (to_json(instance, 0), to_json(schema, 0))
+                let Ok(instance) = loads(arguments, true) else {
+                    return false;
+                };
+                let (Some(instance), Some(schema)) = (to_json(&instance, 0), to_json(schema, 0))
                 else {
                     return false;
                 };
-                jsonschema::validator_for(&schema).is_ok_and(|v| v.is_valid(&instance))
+                jsonschema::options()
+                    .with_draft(python_draft(&schema))
+                    .should_validate_formats(false)
+                    .with_pattern_options(
+                        PatternOptions::fancy_regex().syntax(PatternSyntax::Engine),
+                    )
+                    .build(&schema)
+                    .is_ok_and(|v| v.is_valid(&instance))
             })
             .is_ok_and(|handle| handle.join().unwrap_or(false))
     })
@@ -573,10 +603,7 @@ fn recovered_call_valid(call: &ToolCall, schema: &PyValue, params_text: &str) ->
             return false;
         }
     }
-    let Ok(instance) = loads(&call.arguments, true) else {
-        return false;
-    };
-    schema_valid(&instance, schema)
+    schema_valid(&call.arguments, schema)
 }
 
 /// `parse_qwen_tool_calls`: recovers complete Qwen functions whose outer close is
@@ -593,10 +620,11 @@ pub fn parse_qwen_tool_calls(
     let mut prose = String::new();
     let mut errors = Vec::new();
     let mut pos = 0;
+    let mut chars = SuffixChars::new(text);
     while let Some((start, match_end, paired)) = qwen_search(text, pos) {
         prose.push_str(&text[pos..start]);
         let mut found = if paired {
-            find_marker_span_end(text, match_end, "</tool_call>")
+            find_marker_span_end_with(text, match_end, "</tool_call>", &mut chars)
         } else {
             None
         };

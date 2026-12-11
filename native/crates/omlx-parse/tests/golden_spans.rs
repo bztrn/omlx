@@ -6,6 +6,8 @@ use omlx_parse::tools::spans::{
     MAX_BOUNDARY_SCAN, json_value_end, json_value_end_bytes, marker_payloads,
     repair_parameter_open_tags, strip_marker_spans, wrap_naked_function_calls,
 };
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 
 fn index(rec: &Value) -> usize {
@@ -80,4 +82,35 @@ fn json_value_end_bound_is_262144_chars() {
     assert_eq!(json_value_end(&wide, 0), Some(MAX_BOUNDARY_SCAN));
     let deep = "[".repeat(100_000);
     assert_eq!(json_value_end(&deep, 0), None);
+}
+
+#[test]
+fn marker_payloads_bound_counts_chars_after_earlier_envelopes() {
+    let text = |k: usize| {
+        format!(
+            "{}<tool_call>{{\"a\": \"</tool_call>{}\"}}</tool_call>",
+            "<tool_call>{}</tool_call>".repeat(3),
+            "\u{e9}".repeat(k)
+        )
+    };
+    let fits = marker_payloads(&text(MAX_BOUNDARY_SCAN - 33), "<tool_call>", "</tool_call>");
+    let lens: Vec<usize> = fits.iter().map(|p| p.chars().count()).collect();
+    assert_eq!(lens, [2, 2, 2, 262_132]);
+    let over = marker_payloads(&text(MAX_BOUNDARY_SCAN - 32), "<tool_call>", "</tool_call>");
+    assert_eq!(over, ["{}", "{}", "{}", "{\"a\": \""]);
+}
+
+#[test]
+fn many_envelopes_before_a_long_tail_are_linear() {
+    let text = format!(
+        "{}{}",
+        "<tool_call>{}</tool_call>".repeat(40_000),
+        "x".repeat(1_000_000)
+    );
+    let started = Instant::now();
+    let payloads = marker_payloads(&text, "<tool_call>", "</tool_call>");
+    let elapsed = started.elapsed();
+    assert_eq!(payloads.len(), 40_000);
+    assert!(payloads.iter().all(|p| p == "{}"));
+    assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
 }
