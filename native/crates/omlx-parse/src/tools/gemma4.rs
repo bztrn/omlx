@@ -320,8 +320,8 @@ fn gemma4_transcode_to_json(args_str: &str) -> Result<PyValue, ArgsErr> {
                 let key = if s[i] == '"' {
                     let (tok, next) = t.read_json_string(i)?;
                     i = next;
-                    match loads(&tok, true)? {
-                        PyValue::Str(k) => k,
+                    match &mut loads(&tok, true)? {
+                        PyValue::Str(k) => std::mem::take(k),
                         _ => return Err(value_error("malformed object key")),
                     }
                 } else if let Some((k, next)) = t.read_marked_string(i)? {
@@ -653,7 +653,7 @@ fn k2_calls(
     external: &dyn ExternalParsers,
 ) -> Option<ParseResult> {
     let groups = external.k2_groups(text, tools).ok()?;
-    let (PyValue::List(pair) | PyValue::Tuple(pair)) = groups else {
+    let (PyValue::List(pair) | PyValue::Tuple(pair)) = &groups else {
         return None;
     };
     let [PyValue::Str(cleaned), parsed] = pair.as_slice() else {

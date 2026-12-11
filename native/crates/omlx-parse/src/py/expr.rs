@@ -886,10 +886,10 @@ fn convert_signed_num(e: &Expr) -> Result<PyValue, PyErr> {
     match e {
         Expr::UnaryOp(op @ (UnaryOp::Pos | UnaryOp::Neg), operand) => {
             let v = convert_num(operand)?;
-            Ok(match (op, v) {
-                (UnaryOp::Neg, PyValue::Int(i)) => PyValue::Int(negate_int(&i)),
+            Ok(match (op, &v) {
+                (UnaryOp::Neg, PyValue::Int(i)) => PyValue::Int(negate_int(i)),
                 (UnaryOp::Neg, PyValue::Float(x)) => PyValue::Float(-x),
-                (_, v) => v,
+                _ => v,
             })
         }
         _ => convert_num(e),

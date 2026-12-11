@@ -52,6 +52,10 @@ impl PyInt {
 }
 
 /// A Python value.
+///
+/// Drop is iterative, so a value nested as deep as `json::MAX_DEPTH` frees on
+/// any stack. The derived `Clone`, `PartialEq` and `Debug` recurse once per
+/// level and must not be used on untrusted values of unbounded depth.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PyValue {
     None,
@@ -109,6 +113,30 @@ impl PyValue {
             PyValue::List(v) | PyValue::Tuple(v) => !v.is_empty(),
             PyValue::Dict(d) => !d.is_empty(),
             PyValue::Opaque(_) => true,
+        }
+    }
+}
+
+// Moves the direct children of `value` into `out`.
+fn take_children(value: &mut PyValue, out: &mut Vec<PyValue>) {
+    match value {
+        PyValue::List(items) | PyValue::Tuple(items) => out.append(items),
+        PyValue::Dict(dict) => {
+            for (key, item) in std::mem::take(&mut dict.map).into_values() {
+                out.push(key);
+                out.push(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Drop for PyValue {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        take_children(self, &mut pending);
+        while let Some(mut value) = pending.pop() {
+            take_children(&mut value, &mut pending);
         }
     }
 }
@@ -208,6 +236,13 @@ impl PyDict {
     /// `d.get("key")`.
     pub fn get_str(&self, key: &str) -> Option<&PyValue> {
         self.map.get(&Key::Str(key.to_string())).map(|(_, v)| v)
+    }
+
+    /// Moves out the value of `d["key"]`, leaving `None` in its place.
+    pub fn take_str(&mut self, key: &str) -> Option<PyValue> {
+        self.map
+            .get_mut(&Key::Str(key.to_string()))
+            .map(|(_, v)| std::mem::replace(v, PyValue::None))
     }
 
     /// Items in insertion order.

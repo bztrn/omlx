@@ -52,16 +52,15 @@ fn build_from_value(name: &PyValue, arguments: &PyValue) -> Option<ToolCall> {
 
 // `name` and `arguments` of a decoded JSON object, `None` for any other value.
 fn json_name_and_arguments(content: &str, strict: bool) -> Option<(PyValue, PyValue)> {
-    let PyValue::Dict(parsed) = loads(content, strict).ok()? else {
+    let mut decoded = loads(content, strict).ok()?;
+    let PyValue::Dict(parsed) = &mut decoded else {
         return None;
     };
     let name = parsed
-        .get_str("name")
-        .cloned()
+        .take_str("name")
         .unwrap_or_else(|| PyValue::Str(String::new()));
     let arguments = parsed
-        .get_str("arguments")
-        .cloned()
+        .take_str("arguments")
         .unwrap_or_else(|| PyValue::Dict(PyDict::new()));
     Some((name, arguments))
 }

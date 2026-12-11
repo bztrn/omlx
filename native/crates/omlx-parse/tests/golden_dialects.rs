@@ -102,3 +102,24 @@ fn hermes_drops_a_call_too_deep_to_render() {
     assert_eq!(text, deep);
     assert_eq!(calls, None);
 }
+
+#[test]
+fn hermes_json_arguments_9990_levels_deep_parse_on_a_2_mib_stack() {
+    let n = 9990;
+    let text = format!(
+        "<|tool_call_start|>{{\"name\": \"f\", \"arguments\": {{\"a\": {}{}}}}}<|tool_call_end|>",
+        "[".repeat(n),
+        "]".repeat(n)
+    );
+    let parsed = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || parse_hermes_tool_calls(&text))
+        .expect("spawn")
+        .join()
+        .expect("no stack overflow");
+    assert_eq!(parsed.0, "");
+    let calls = parsed.1.expect("one call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "f");
+    assert_eq!(calls[0].arguments.len(), 19_987);
+}

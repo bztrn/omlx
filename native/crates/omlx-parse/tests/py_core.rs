@@ -251,3 +251,18 @@ fn json_raw_decode_matches_python() {
     let (v, end) = raw_decode(control, 0, false).unwrap();
     assert_eq!((to_wire(&v), end), (json!(["a\u{1}"]), 6));
 }
+
+#[test]
+fn deepest_decoded_values_drop_on_a_256_kib_stack() {
+    let lists = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+    let dicts = format!("{}1{}", "{\"a\": ".repeat(MAX_DEPTH), "}".repeat(MAX_DEPTH));
+    for text in [lists, dicts] {
+        let value = loads(&text, true).expect("MAX_DEPTH levels decode");
+        let dropped = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || drop(value))
+            .expect("spawn")
+            .join();
+        assert!(dropped.is_ok());
+    }
+}
