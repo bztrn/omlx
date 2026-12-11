@@ -59,3 +59,10 @@ Source of truth for what the crate ports. Line numbers are `omlx/api/*.py` at ba
 - `ast` features outside the subset the parsers can observe (lambda, comprehensions, f-strings, walrus, starred targets) are treated as `SyntaxError` by `py::expr`; Python would parse them and the Hermes parser would then drop the call or keep it as unparsed text. Goldens contain none.
 - Python recursion limits are matched at the thresholds measured on Python 3.12.3 from a shallow stack (JSON 9997 levels, `ast.parse` 200 brackets, `ast.unparse` 330 nested binary operations); deeper stacks in the server may hit Python's limit earlier.
 - `sanitize_tool_call_markup` with a K2 tokenizer (`<ifm|tool_calls>`) builds its stream filter with `NoExternalParsers`, so a pending K2 envelope at `finish()` is kept as raw text where Python strips it through `parse_tool_groups`. Goldens contain none (every recorded `k2` transcript of that function is empty).
+- Schema validation of a recovered `parse_qwen_tool_calls` call follows `jsonschema.validate(instance, schema)` without a format checker: `format` is never asserted, the draft is the one Python's `validator_for` picks (an unknown or `https://` draft-07 `$schema` gets the latest draft), and `pattern` runs on fancy-regex in its own syntax. Remaining differences, each with one example:
+  - `$` matches before a final newline in Python only: `^abc$` against `"abc\n"` passes in Python and fails in Rust.
+  - `\Z` is the absolute end in Python and allows trailing newlines in fancy-regex: `^[a-z]+\Z` against `"abc\n"` fails in Python and passes in Rust.
+  - `\w` includes combining marks in Rust only: `^\w+$` against `"á"` fails in Python and passes in Rust.
+  - Syntax Python `re` rejects (a `SchemaError`, so `malformed`) but fancy-regex accepts: `\p{L}`.
+  - `$schema` draft-03 is validated as draft 4 (the crate has no draft 3): a draft-03 `"required": true` on a property is `malformed` in Rust and accepted in Python.
+  - `$schema` spellings Python's `urlsplit` normalizes beyond an empty trailing `#` (an upper-case scheme, an empty `?`, leading spaces) get the latest draft in Rust.

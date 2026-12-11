@@ -31,7 +31,7 @@ fn parse_tool_calls_goldens() {
 
 #[test]
 fn parse_qwen_tool_calls_goldens() {
-    check_records("tool_calls/parse_qwen_tool_calls.jsonl", 7, |rec| {
+    check_records("tool_calls/parse_qwen_tool_calls.jsonl", 21, |rec| {
         let tok = profile(arg(rec, "tokenizer"));
         let tools = tools_arg(rec);
         let (text, calls, errors) = parse_qwen_tool_calls(

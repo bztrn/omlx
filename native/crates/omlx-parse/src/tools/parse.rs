@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+use jsonschema::{Draft, PatternOptions, PatternSyntax};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 
@@ -534,8 +535,29 @@ fn to_json(value: &PyValue, depth: usize) -> Option<Value> {
     })
 }
 
-// `jsonschema.validate(instance, schema)` succeeds. Conversion, validation and
-// drop recurse over the values, so they run on a thread with a larger stack.
+// The draft Python's `validator_for` picks: its known `$schema` URIs, with an
+// empty fragment dropped, and the latest draft for anything else. Draft 3 has no
+// counterpart in the crate and maps to draft 4.
+fn python_draft(schema: &Value) -> Draft {
+    let Some(uri) = schema.get("$schema").and_then(Value::as_str) else {
+        return Draft::Draft202012;
+    };
+    match uri.strip_suffix('#').unwrap_or(uri) {
+        "http://json-schema.org/draft-03/schema" | "http://json-schema.org/draft-04/schema" => {
+            Draft::Draft4
+        }
+        "http://json-schema.org/draft-06/schema" => Draft::Draft6,
+        "http://json-schema.org/draft-07/schema" => Draft::Draft7,
+        "https://json-schema.org/draft/2019-09/schema" => Draft::Draft201909,
+        _ => Draft::Draft202012,
+    }
+}
+
+// `jsonschema.validate(instance, schema)` succeeds. Python passes no format
+// checker, so `format` is never asserted, and `pattern` runs through `re.search`,
+// whose syntax and Unicode classes fancy-regex shares more closely than the
+// crate's ECMA-262 translation. Conversion, validation and drop recurse over the
+// values, so they run on a thread with a larger stack.
 fn schema_valid(instance: &PyValue, schema: &PyValue) -> bool {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -545,7 +567,14 @@ fn schema_valid(instance: &PyValue, schema: &PyValue) -> bool {
                 else {
                     return false;
                 };
-                jsonschema::validator_for(&schema).is_ok_and(|v| v.is_valid(&instance))
+                jsonschema::options()
+                    .with_draft(python_draft(&schema))
+                    .should_validate_formats(false)
+                    .with_pattern_options(
+                        PatternOptions::fancy_regex().syntax(PatternSyntax::Engine),
+                    )
+                    .build(&schema)
+                    .is_ok_and(|v| v.is_valid(&instance))
             })
             .is_ok_and(|handle| handle.join().unwrap_or(false))
     })

@@ -10,6 +10,7 @@ extractors import.
 
 import argparse
 import builtins
+import contextlib
 import inspect
 import json
 import logging
@@ -320,6 +321,54 @@ FUNCS = [
 ]
 
 
+def _qwen_recovery(schema, value):
+    """A recovered qwen call (outer close missing) for tool ``f`` with ``schema``."""
+    return (
+        "parse_qwen_tool_calls",
+        {
+            "text": f"<tool_call><function=f><parameter=v>{value}</parameter></function>",
+            "tokenizer": None,
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}],
+            "finish_reason": "stop",
+        },
+    )
+
+
+def _string_param(spec, meta=None):
+    schema = {"type": "object", "properties": {"v": {"type": "string", **spec}}}
+    return schema if meta is None else {"$schema": meta, **schema}
+
+
+DRAFT7 = "http://json-schema.org/draft-07/schema#"
+DRAFT7_HTTPS = "https://json-schema.org/draft-07/schema#"
+REF_WITH_SIBLING = {
+    "type": "object",
+    "definitions": {"s": {"type": "string"}},
+    "properties": {"v": {"$ref": "#/definitions/s", "maxLength": 2}},
+}
+
+# Inputs no corpus test feeds: how a recovered call is checked against its schema.
+EXTRA_CALLS = [
+    _qwen_recovery(_string_param({"format": "email"}, DRAFT7), "not-an-email"),
+    _qwen_recovery(
+        _string_param({"format": "date-time"}, "http://json-schema.org/draft-04/schema#"),
+        "nope",
+    ),
+    _qwen_recovery(_string_param({"maxLength": 2}, DRAFT7), "abc"),
+    _qwen_recovery(_string_param({"maxLength": 2}, "https://example.com/meta"), "abc"),
+    _qwen_recovery(_string_param({"format": "uri"}, "https://example.com/meta"), "x y"),
+    _qwen_recovery(_string_param({"maxLength": 2}, None), "a"),
+    _qwen_recovery({"$schema": DRAFT7, **REF_WITH_SIBLING}, "abc"),
+    _qwen_recovery({"$schema": DRAFT7_HTTPS, **REF_WITH_SIBLING}, "abc"),
+    _qwen_recovery(_string_param({"pattern": r"^\d+$"}), "\u0661\u0662\u0663"),
+    _qwen_recovery(_string_param({"pattern": r"^\w+$"}), "h\u00e9llo"),
+    _qwen_recovery(_string_param({"pattern": r"^(?P<n>a)(?P=n)$"}), "aa"),
+    _qwen_recovery(_string_param({"pattern": r"^(?=.*\d)[a-z0-9]+$"}), "abc"),
+    _qwen_recovery(_string_param({"pattern": r"^[a-z]+\Z"}), "abc"),
+    _qwen_recovery({"$schema": None, **_string_param({"maxLength": 2})}, "a"),
+]
+
+
 def enc_out(v):
     """Encode a parser result; tool-call ids are random and left out."""
     from omlx.api.openai_models import ToolCall
@@ -426,6 +475,13 @@ def record_tool_calls():
             setattr(tc, name, originals[name])
 
     run_corpus(CORPUS, install, uninstall)
+    install()
+    try:
+        for name, kwargs in EXTRA_CALLS:
+            with contextlib.suppress(Exception):
+                getattr(tc, name)(**kwargs)
+    finally:
+        uninstall()
     logging.disable(logging.CRITICAL)
 
     out = []
