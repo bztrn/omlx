@@ -7,6 +7,10 @@ pub enum ConfigError {
     /// The text is not JSON as Python's `json.loads` accepts it.
     #[error("invalid JSON at byte {offset}: {message}")]
     Json { message: String, offset: usize },
+    /// The text is valid for `json.loads` but exceeds what this parser can
+    /// represent; the file must be left untouched.
+    #[error("unsupported JSON at byte {offset}: {limit}")]
+    Unsupported { limit: &'static str, offset: usize },
     /// A value has a type or content for which `omlx/settings.py` raises.
     #[error("{context}: {message}")]
     Value { context: String, message: String },

@@ -5,6 +5,10 @@
 //! size up to `i128`, duplicate keys where the last value wins at the first
 //! position) and `dumps_indent2` writes what `json.dumps(value, indent=2)`
 //! writes, including ASCII escaping and Python float formatting.
+//!
+//! Deviation: documents `json.loads` accepts but this parser cannot hold (a lone
+//! surrogate escape, an integer beyond `i128`, nesting beyond 512 levels) fail
+//! with `ConfigError::Unsupported`, never `ConfigError::Json`.
 
 use std::fmt::Write as _;
 
@@ -57,6 +61,13 @@ impl Parser<'_> {
     fn error(&self, message: &str) -> ConfigError {
         ConfigError::Json {
             message: message.to_string(),
+            offset: self.pos,
+        }
+    }
+
+    fn unsupported(&self, limit: &'static str) -> ConfigError {
+        ConfigError::Unsupported {
+            limit,
             offset: self.pos,
         }
     }
@@ -141,7 +152,7 @@ impl Parser<'_> {
         } else {
             text.parse::<i128>()
                 .map(Value::Int)
-                .map_err(|_| self.error("Integer out of range"))
+                .map_err(|_| self.unsupported("integer beyond i128"))
         }
     }
 
@@ -204,7 +215,8 @@ impl Parser<'_> {
                                 }
                             }
                             out.push(
-                                char::from_u32(code).ok_or_else(|| self.error("Lone surrogate"))?,
+                                char::from_u32(code)
+                                    .ok_or_else(|| self.unsupported("lone surrogate escape"))?,
                             );
                         }
                         _ => {
@@ -222,7 +234,7 @@ impl Parser<'_> {
         self.pos += 1;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err(self.error("Nesting too deep"));
+            return Err(self.unsupported("nesting beyond 512 levels"));
         }
         self.skip_ws();
         Ok(())

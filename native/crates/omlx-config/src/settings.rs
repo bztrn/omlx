@@ -116,12 +116,14 @@ impl Settings {
         Ok(s)
     }
 
-    /// Loads the text of a `settings.json`. Invalid JSON yields `Loaded::Corrupt`
-    /// with defaults; a section Python cannot convert yields an error.
+    /// Loads the text of a `settings.json`. Text Python also rejects yields
+    /// `Loaded::Corrupt` with defaults; text Python accepts but the parser cannot
+    /// represent is `ConfigError::Unsupported`; a section Python cannot convert yields an error.
     pub fn load_text(text: &str) -> Result<Loaded, ConfigError> {
         match pyjson::parse(text) {
             Ok(value) => Settings::from_value(&value).map(Loaded::Parsed),
-            Err(_) => Ok(Loaded::Corrupt(Settings::default())),
+            Err(ConfigError::Json { .. }) => Ok(Loaded::Corrupt(Settings::default())),
+            Err(other) => Err(other),
         }
     }
 

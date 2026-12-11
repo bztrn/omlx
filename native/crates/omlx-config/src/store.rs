@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Reading and writing `settings.json` under a base directory.
+//!
+//! Deviation: when `settings.json` cannot be read, or a corrupt one cannot be
+//! renamed aside, `load` fails closed with `ConfigError::Io` naming that path;
+//! Python logs and continues with defaults.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -173,7 +177,7 @@ pub fn load(base: &Path) -> Result<Settings, ConfigError> {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let backup = base.join(quarantine_name(now));
-            fs::rename(&path, &backup).map_err(|e| ConfigError::io(&backup, e))?;
+            fs::rename(&path, &backup).map_err(|e| ConfigError::io(&path, e))?;
             Ok(settings)
         }
     }
