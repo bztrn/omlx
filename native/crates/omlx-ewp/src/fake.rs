@@ -34,6 +34,8 @@ const DEFAULT_MAX_TOKENS: u32 = 16;
 const MODEL_BYTES: u64 = 1000;
 /// Pause before each token, so that a client can act while a generation runs.
 const TOKEN_INTERVAL: Duration = Duration::from_millis(2);
+/// Tokens after which a generation of [`Fault::StopEarly`] ends.
+pub const STOP_EARLY_TOKENS: u64 = 48;
 
 /// A protocol violation the fake host commits on purpose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -47,6 +49,9 @@ pub enum Fault {
     IgnoreDisconnect,
     /// Send `new_token_ids: null` in every `out` event, which the schema forbids.
     NullTokenIds,
+    /// End every generation after [`STOP_EARLY_TOKENS`] tokens with finish_reason `stop`,
+    /// as a model does that reaches its end-of-sequence token.
+    StopEarly,
 }
 
 #[derive(Debug, Default)]
@@ -245,6 +250,10 @@ impl Run {
             out.completion_tokens = self.produced;
             out.finished = self.produced == self.max_tokens;
             out.finish_reason = out.finished.then(|| "length".to_owned());
+            if self.shared.fault == Fault::StopEarly && self.produced == STOP_EARLY_TOKENS {
+                out.finished = true;
+                out.finish_reason = Some("stop".to_owned());
+            }
         }
         if out.finished {
             self.phase = Phase::Done;

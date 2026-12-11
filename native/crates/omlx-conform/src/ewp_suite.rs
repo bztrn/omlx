@@ -390,15 +390,24 @@ impl Suite<'_> {
                 Event::Out(out) => {
                     let now = tokio::time::Instant::now();
                     first.get_or_insert((now, out.completion_tokens));
-                    last = Some((now, out.completion_tokens));
+                    last = Some((now, out));
                 }
                 Event::Error(error) => return Err(format!("error event {error:?}")),
                 Event::Queued(_) | Event::Loading(_) => {}
             }
         }
-        let (Some((start, from)), Some((end, to))) = (first, last) else {
+        let (Some((start, from)), Some((end, terminal))) = (first, last) else {
             return Err("no output".to_owned());
         };
+        let to = terminal.completion_tokens;
+        // A model that stops by itself would also end the drop request within the settle window.
+        if terminal.finish_reason.as_deref() != Some("length") || to < u64::from(CALIBRATION_TOKENS)
+        {
+            return Ok(Err(format!(
+                "the calibration ended with finish_reason {:?} after {to} of {CALIBRATION_TOKENS} tokens",
+                terminal.finish_reason
+            )));
+        }
         let tokens = to.saturating_sub(from);
         if tokens < 2 {
             return Ok(Err(format!("the calibration produced {to} tokens")));

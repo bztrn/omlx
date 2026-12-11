@@ -143,3 +143,30 @@ async fn a_host_whose_events_break_the_schema_fails() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_model_that_stops_before_the_calibration_ends_skips_the_drop_check() {
+    let (_dir, client) = serve(FakeHost::with_fault(Fault::StopEarly));
+    let results = ewp_suite::run(&client, &options(false)).await;
+    let lines: Vec<String> = results.iter().map(|result| result.line()).collect();
+    assert_eq!(
+        lines,
+        [
+            "ok hello",
+            "ok memory_shape",
+            "ok generation_greedy",
+            "ok generation_deterministic",
+            "ok completion_input",
+            "ok unknown_model",
+            "ok invalid_request",
+            "ok duplicate_id",
+            "ok delete_aborts",
+            "skip drop_aborts: the calibration ended with finish_reason Some(\"stop\") \
+             after 48 of 64 tokens",
+            "ok prepare",
+            "ok evict",
+            "skip embeddings: no --embedding-model",
+            "skip rerank: no --rerank-model",
+        ]
+    );
+}
