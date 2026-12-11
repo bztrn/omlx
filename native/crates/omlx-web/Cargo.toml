@@ -18,3 +18,4 @@ indexmap.workspace = true
 
 [dev-dependencies]
 similar.workspace = true
+sha2.workspace = true
