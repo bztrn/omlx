@@ -3262,3 +3262,662 @@ MSG
 
 ---
 
+### Task 4: Thinking parser
+
+**Model:** sonnet
+**Chain:** protocol-units
+**Depends on:** 2
+
+**Files:**
+- Modify: `native/crates/omlx-parse/src/lib.rs` (add `pub mod thinking;` after `pub mod py;`)
+- Create: `native/crates/omlx-parse/src/thinking.rs`
+- Create: `native/crates/omlx-parse/tests/golden_thinking.rs`
+
+**Interfaces:**
+- Consumes: `omlx_parse::py::text::{is_space, py_lstrip, py_rstrip, py_strip}` (Task 2); `tests/common::{arg, arg_str, check_records, read_jsonl}` (Task 2).
+- Produces (`omlx_parse::thinking`, used by Task 10):
+
+```rust
+pub trait ThinkingTokenizer {
+    fn attr(&self, name: &str) -> Option<&str>;          // "think_start" | "think_end" | "name_or_path"
+    fn id_attr(&self, name: &str) -> Option<i64>;        // "think_start_id" | "think_end_id"
+    fn token_id(&self, token: &str) -> Option<i64>;      // convert_tokens_to_ids, None for unknown/unk
+    fn encode(&self, text: &str) -> Option<Vec<i64>>;    // encode(text, add_special_tokens=False)
+}
+pub struct TokenizerFacts { pub think_start: Option<String>, pub think_end: Option<String>, pub name_or_path: Option<String>,
+    pub think_start_id: Option<i64>, pub think_end_id: Option<i64>,
+    pub token_ids: HashMap<String, Option<i64>>, pub encodings: HashMap<String, Option<Vec<i64>>> }   // impl ThinkingTokenizer
+pub fn normalize_think_tags(text: &str) -> String;
+pub fn final_turn_start(tok: &dyn ThinkingTokenizer, prompt_token_ids: &[i64]) -> Option<usize>;
+pub fn leading_thinking_only(tok: Option<&dyn ThinkingTokenizer>) -> bool;
+pub fn prompt_opens_thinking(tok: Option<&dyn ThinkingTokenizer>, prompt: &str, prompt_token_ids: Option<&[i64]>) -> (bool, String);
+pub struct ExtractOptions { pub truncated: bool, pub start_in_thinking: bool, pub leading_only: bool }   // Default = all false
+pub fn extract_thinking(text: &str, opts: ExtractOptions) -> (String, String);   // (thinking, content)
+pub struct ThinkingParser;
+impl ThinkingParser {
+    pub fn new(start_in_thinking: bool, leading_only: bool) -> Self;
+    pub fn feed(&mut self, chunk: &str) -> (String, String);
+    pub fn finish(&mut self, truncated: bool, has_tool_calls: bool) -> (String, String);
+}
+```
+
+This ports `omlx/api/thinking.py` lines 18-520. `ThinkingBudgetProcessor` (line 522 on) is out of scope (ruling R4). The tokenizer is reached through the trait so the server can back it with a real tokenizer later; the goldens back it with `TokenizerFacts`, the answers the Python helpers got from the stub tokenizers (golden key `token_ids` maps a tag to its id or `null`, `encodings` lists `[text, ids-or-null]`).
+
+- [ ] **Step 1: Write the failing tests.** Create `native/crates/omlx-parse/tests/golden_thinking.rs` (the last two tests pin Python whitespace and multibyte chunk boundaries; their expected values were printed by the Python reference):
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+mod common;
+
+use common::{arg, arg_str, check_records, read_jsonl};
+use omlx_parse::thinking::{
+    ExtractOptions, ThinkingParser, ThinkingTokenizer, TokenizerFacts, extract_thinking,
+    final_turn_start, leading_thinking_only, normalize_think_tags, prompt_opens_thinking,
+};
+use serde_json::{Value, json};
+
+fn ids(v: &Value) -> Vec<i64> {
+    v.as_array()
+        .expect("token ids are a list")
+        .iter()
+        .map(|x| x.as_i64().expect("token id is an int"))
+        .collect()
+}
+
+fn facts(v: &Value) -> Option<TokenizerFacts> {
+    if v.is_null() {
+        return None;
+    }
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(TokenizerFacts {
+        think_start: text("think_start"),
+        think_end: text("think_end"),
+        name_or_path: text("name_or_path"),
+        think_start_id: v["think_start_id"].as_i64(),
+        think_end_id: v["think_end_id"].as_i64(),
+        token_ids: v["token_ids"]
+            .as_object()
+            .expect("token_ids object")
+            .iter()
+            .map(|(k, x)| (k.clone(), x.as_i64()))
+            .collect(),
+        encodings: v["encodings"]
+            .as_array()
+            .expect("encodings list")
+            .iter()
+            .map(|pair| {
+                let text = pair[0].as_str().expect("encoded text").to_string();
+                (text, (!pair[1].is_null()).then(|| ids(&pair[1])))
+            })
+            .collect(),
+    })
+}
+
+fn flag(rec: &Value, name: &str) -> bool {
+    arg(rec, name).as_bool().unwrap_or(false)
+}
+
+#[test]
+fn normalize_think_tags_goldens() {
+    check_records("thinking/normalize_think_tags.jsonl", 4, |rec| {
+        Ok(json!(normalize_think_tags(arg_str(rec, "text"))))
+    });
+}
+
+#[test]
+fn extract_thinking_goldens() {
+    check_records("thinking/extract_thinking.jsonl", 83, |rec| {
+        let opts = ExtractOptions {
+            truncated: flag(rec, "truncated"),
+            start_in_thinking: flag(rec, "start_in_thinking"),
+            leading_only: flag(rec, "leading_only"),
+        };
+        let (thinking, content) = extract_thinking(arg_str(rec, "text"), opts);
+        Ok(json!([thinking, content]))
+    });
+}
+
+#[test]
+fn final_turn_start_goldens() {
+    check_records("thinking/final_turn_start.jsonl", 8, |rec| {
+        let tok = facts(arg(rec, "tokenizer")).expect("a tokenizer");
+        Ok(json!(final_turn_start(
+            &tok,
+            &ids(arg(rec, "prompt_token_ids"))
+        )))
+    });
+}
+
+#[test]
+fn leading_thinking_only_goldens() {
+    check_records("thinking/leading_thinking_only.jsonl", 3, |rec| {
+        let tok = facts(arg(rec, "tokenizer"));
+        Ok(json!(leading_thinking_only(
+            tok.as_ref().map(|t| t as &dyn ThinkingTokenizer)
+        )))
+    });
+}
+
+#[test]
+fn prompt_opens_thinking_goldens() {
+    check_records("thinking/prompt_opens_thinking.jsonl", 9, |rec| {
+        let tok = facts(arg(rec, "tokenizer"));
+        let prompt_ids = rec["args"].get("prompt_token_ids").map(ids);
+        let (opens, tag) = prompt_opens_thinking(
+            tok.as_ref().map(|t| t as &dyn ThinkingTokenizer),
+            arg_str(rec, "prompt"),
+            prompt_ids.as_deref(),
+        );
+        Ok(json!([opens, tag]))
+    });
+}
+
+fn replay_parser(rel: &str, expected_len: usize) {
+    let records = read_jsonl(rel);
+    assert_eq!(records.len(), expected_len, "{rel} record count");
+    let mut failures = Vec::new();
+    for (n, rec) in records.iter().enumerate() {
+        let start = rec["start_in_thinking"]
+            .as_bool()
+            .expect("start_in_thinking");
+        let leading = rec["leading_only"].as_bool().expect("leading_only");
+        let mut parser = ThinkingParser::new(start, leading);
+        for (k, op) in rec["ops"].as_array().expect("ops").iter().enumerate() {
+            let (thinking, content) = match op["op"].as_str() {
+                Some("feed") => parser.feed(op["text"].as_str().expect("feed text")),
+                Some("finish") => parser.finish(
+                    op["truncated"].as_bool().expect("truncated"),
+                    op["has_tool_calls"].as_bool().expect("has_tool_calls"),
+                ),
+                other => panic!("{rel}#{n}: unknown op {other:?}"),
+            };
+            if json!([thinking, content]) != op["out"] {
+                failures.push(format!(
+                    "{rel}#{n} op {k}: expected {} got [{thinking:?}, {content:?}]",
+                    op["out"]
+                ));
+                break;
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} sessions differ:\n{}",
+        failures.len(),
+        failures[..failures.len().min(10)].join("\n")
+    );
+}
+
+#[test]
+fn parser_session_goldens() {
+    replay_parser("thinking/parser_sessions.jsonl", 28);
+}
+
+#[test]
+fn parser_chunking_goldens() {
+    replay_parser("thinking/parser_chunkings.jsonl", 2016);
+}
+
+#[test]
+fn python_whitespace_around_leading_think() {
+    let opts = ExtractOptions {
+        leading_only: true,
+        ..ExtractOptions::default()
+    };
+    assert_eq!(
+        extract_thinking(
+            "\u{1c}\u{3000}<think> plan \u{1f}</think>\u{1d}answer\u{85}",
+            opts
+        ),
+        ("plan".to_string(), "answer".to_string())
+    );
+    let mut parser = ThinkingParser::new(false, true);
+    assert_eq!(
+        parser.feed("\u{1c}<think>a</think>b"),
+        ("a".to_string(), "\u{1c}b".to_string())
+    );
+}
+
+#[test]
+fn cjk_chunks_split_around_partial_tags() {
+    let mut parser = ThinkingParser::new(false, false);
+    assert_eq!(parser.feed("思考<thi"), (String::new(), "思考".to_string()));
+    assert_eq!(
+        parser.feed("nk>推理</th"),
+        ("推理".to_string(), String::new())
+    );
+    assert_eq!(parser.feed("ink>答"), (String::new(), "答".to_string()));
+    assert_eq!(parser.finish(false, false), (String::new(), String::new()));
+}
+```
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_thinking`
+Expected: compile error, `unresolved import omlx_parse::thinking`.
+
+- [ ] **Step 2: Implement.** Add `pub mod thinking;` to `native/crates/omlx-parse/src/lib.rs` directly after `pub mod py;`, and create `native/crates/omlx-parse/src/thinking.rs`:
+
+```rust
+// SPDX-License-Identifier: Apache-2.0
+//! Separation of `<think>...</think>` reasoning from content (`omlx/api/thinking.py`).
+
+use std::collections::HashMap;
+
+use crate::py::text::{is_space, py_lstrip, py_rstrip, py_strip};
+
+const OPEN_TAG: &str = "<think>";
+const CLOSE_TAG: &str = "</think>";
+const MINIMAX_OPEN_TAG: &str = "<mm:think>";
+const MINIMAX_CLOSE_TAG: &str = "</mm:think>";
+const HY3_OPEN_TAG: &str = "<think:opensource>";
+const HY3_CLOSE_TAG: &str = "</think:opensource>";
+const TURN_START_TAGS: [&str; 4] = [
+    "<|im_start|>",
+    "<|start_header_id|>",
+    "<start_of_turn>",
+    "<\u{ff5c}Assistant\u{ff5c}>",
+];
+
+/// What the thinking helpers ask a tokenizer.
+pub trait ThinkingTokenizer {
+    /// A string attribute (`think_start`, `think_end`, `name_or_path`), `None` when absent.
+    fn attr(&self, name: &str) -> Option<&str>;
+    /// An integer attribute (`think_start_id`, `think_end_id`) as `int()` reads it.
+    fn id_attr(&self, name: &str) -> Option<i64>;
+    /// `convert_tokens_to_ids(token)`, `None` for an unknown token or an error.
+    fn token_id(&self, token: &str) -> Option<i64>;
+    /// `encode(text, add_special_tokens=False)`, `None` when encoding fails.
+    fn encode(&self, text: &str) -> Option<Vec<i64>>;
+}
+
+/// A tokenizer recorded as data: the answers it gives for each string.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenizerFacts {
+    pub think_start: Option<String>,
+    pub think_end: Option<String>,
+    pub name_or_path: Option<String>,
+    pub think_start_id: Option<i64>,
+    pub think_end_id: Option<i64>,
+    pub token_ids: HashMap<String, Option<i64>>,
+    pub encodings: HashMap<String, Option<Vec<i64>>>,
+}
+
+impl ThinkingTokenizer for TokenizerFacts {
+    fn attr(&self, name: &str) -> Option<&str> {
+        match name {
+            "think_start" => self.think_start.as_deref(),
+            "think_end" => self.think_end.as_deref(),
+            "name_or_path" => self.name_or_path.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn id_attr(&self, name: &str) -> Option<i64> {
+        match name {
+            "think_start_id" => self.think_start_id,
+            "think_end_id" => self.think_end_id,
+            _ => None,
+        }
+    }
+
+    fn token_id(&self, token: &str) -> Option<i64> {
+        self.token_ids.get(token).copied().flatten()
+    }
+
+    fn encode(&self, text: &str) -> Option<Vec<i64>> {
+        self.encodings.get(text).cloned().flatten()
+    }
+}
+
+/// Rewrites MiniMax and HY3 think tags to `<think>` / `</think>`.
+pub fn normalize_think_tags(text: &str) -> String {
+    text.replace(MINIMAX_OPEN_TAG, OPEN_TAG)
+        .replace(MINIMAX_CLOSE_TAG, CLOSE_TAG)
+        .replace(HY3_OPEN_TAG, OPEN_TAG)
+        .replace(HY3_CLOSE_TAG, CLOSE_TAG)
+}
+
+fn think_end_token_ids(tok: &dyn ThinkingTokenizer) -> Option<Vec<i64>> {
+    if let Some(id) = tok.id_attr("think_end_id") {
+        return Some(vec![id]);
+    }
+    let tag = match tok.attr("think_end") {
+        Some(t) if !t.is_empty() => t,
+        _ => CLOSE_TAG,
+    };
+    if let Some(ids) = tok.encode(tag).filter(|ids| !ids.is_empty()) {
+        return Some(ids);
+    }
+    tok.token_id(CLOSE_TAG).map(|id| vec![id])
+}
+
+/// Index of the last chat turn marker in `prompt_token_ids`.
+pub fn final_turn_start(tok: &dyn ThinkingTokenizer, prompt_token_ids: &[i64]) -> Option<usize> {
+    let markers: Vec<i64> = TURN_START_TAGS
+        .iter()
+        .filter_map(|tag| tok.token_id(tag))
+        .collect();
+    if markers.is_empty() {
+        return None;
+    }
+    prompt_token_ids.iter().rposition(|id| markers.contains(id))
+}
+
+/// Whether the model thinks only in one block at the start of its output.
+pub fn leading_thinking_only(tok: Option<&dyn ThinkingTokenizer>) -> bool {
+    let Some(tok) = tok else {
+        return false;
+    };
+    if tok.attr("think_start") == Some(MINIMAX_OPEN_TAG) {
+        return true;
+    }
+    tok.attr("name_or_path").is_some_and(|name| {
+        let lower = name.to_lowercase();
+        lower.contains("qwen3") || name.contains("Qwen3") || lower.contains("qwen4")
+    })
+}
+
+/// Whether the engine would prepend the think tag for this prompt, and the tag.
+pub fn prompt_opens_thinking(
+    tok: Option<&dyn ThinkingTokenizer>,
+    prompt: &str,
+    prompt_token_ids: Option<&[i64]>,
+) -> (bool, String) {
+    let think_tag = tok
+        .and_then(|t| t.attr("think_start"))
+        .filter(|t| !t.is_empty())
+        .unwrap_or(OPEN_TAG)
+        .to_string();
+    let Some(tok) = tok else {
+        return (py_rstrip(prompt).ends_with(&think_tag), think_tag);
+    };
+    let Some(start_id) = tok
+        .id_attr("think_start_id")
+        .or_else(|| tok.token_id(&think_tag))
+    else {
+        return (false, think_tag);
+    };
+    let prompt_ids = match prompt_token_ids {
+        Some(ids) => ids.to_vec(),
+        None => tok.encode(prompt).unwrap_or_default(),
+    };
+    if prompt_ids.is_empty() || start_id == 0 {
+        return (false, think_tag);
+    }
+    let tail_from = match final_turn_start(tok, &prompt_ids) {
+        Some(i) => i,
+        None => prompt_ids.len().saturating_sub(3),
+    };
+    let last_tokens = &prompt_ids[tail_from..];
+    let Some(last_idx) = last_tokens.iter().rposition(|&id| id == start_id) else {
+        return (false, think_tag);
+    };
+    let after_start = &last_tokens[last_idx + 1..];
+    if !after_start.is_empty()
+        && let Some(end_ids) = think_end_token_ids(tok)
+        && after_start.contains(&end_ids[0])
+    {
+        return (false, think_tag);
+    }
+    (true, think_tag)
+}
+
+/// Options of `extract_thinking`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtractOptions {
+    pub truncated: bool,
+    pub start_in_thinking: bool,
+    pub leading_only: bool,
+}
+
+/// Splits complete output into `(thinking, content)`.
+pub fn extract_thinking(text: &str, opts: ExtractOptions) -> (String, String) {
+    if text.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut text = normalize_think_tags(text);
+    if opts.start_in_thinking && !py_lstrip(&text).starts_with(OPEN_TAG) {
+        text = format!("{OPEN_TAG}{text}");
+    }
+    if opts.leading_only {
+        return extract_leading_thinking(&text, opts.truncated, opts.start_in_thinking);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut remaining = text.clone();
+    while let Some(open) = remaining.find(OPEN_TAG) {
+        let body_start = open + OPEN_TAG.len();
+        let Some(rel) = remaining[body_start..].find(CLOSE_TAG) else {
+            break;
+        };
+        let close = body_start + rel;
+        parts.push(remaining[body_start..close].to_string());
+        remaining = format!(
+            "{}{}",
+            &remaining[..open],
+            &remaining[close + CLOSE_TAG.len()..]
+        );
+    }
+    if opts.truncated
+        && let Some((before, after)) = remaining.split_once(OPEN_TAG)
+    {
+        parts.push(after.to_string());
+        remaining = before.to_string();
+    }
+    if !parts.is_empty() {
+        return (
+            py_strip(&parts.join("\n")).to_string(),
+            py_strip(&remaining).to_string(),
+        );
+    }
+    let has_open = text.contains(OPEN_TAG);
+    let has_close = text.contains(CLOSE_TAG);
+    if has_close
+        && !has_open
+        && let Some(close) = text.find(CLOSE_TAG)
+    {
+        return (
+            py_strip(&text[..close]).to_string(),
+            py_strip(&text[close + CLOSE_TAG.len()..]).to_string(),
+        );
+    }
+    if has_open
+        && !has_close
+        && let Some(open) = text.find(OPEN_TAG)
+    {
+        let joined = format!("{}{}", &text[..open], &text[open + OPEN_TAG.len()..]);
+        return (String::new(), py_strip(&joined).to_string());
+    }
+    (String::new(), text)
+}
+
+fn extract_leading_thinking(
+    text: &str,
+    truncated: bool,
+    start_in_thinking: bool,
+) -> (String, String) {
+    let mut body = py_lstrip(text);
+    if let Some(rest) = body.strip_prefix(OPEN_TAG) {
+        body = rest;
+    } else if let Some(rest) = body.strip_prefix(CLOSE_TAG) {
+        return (String::new(), py_strip(rest).to_string());
+    } else if !start_in_thinking {
+        return (String::new(), text.to_string());
+    }
+    match body.find(CLOSE_TAG) {
+        None if truncated => (py_strip(body).to_string(), String::new()),
+        None => (String::new(), py_strip(body).to_string()),
+        Some(end) => (
+            py_strip(&body[..end]).to_string(),
+            py_strip(&body[end + CLOSE_TAG.len()..]).to_string(),
+        ),
+    }
+}
+
+/// Streaming separator of thinking and content.
+#[derive(Clone, Debug, Default)]
+pub struct ThinkingParser {
+    in_thinking: bool,
+    buffer: String,
+    leading_only: bool,
+    tags_done: bool,
+    text_seen: bool,
+    close_seen: bool,
+    thinking_accumulated: String,
+    content_emitted: bool,
+}
+
+impl ThinkingParser {
+    /// `ThinkingParser(start_in_thinking=..., leading_only=...)`.
+    pub fn new(start_in_thinking: bool, leading_only: bool) -> Self {
+        Self {
+            in_thinking: start_in_thinking,
+            leading_only,
+            ..Self::default()
+        }
+    }
+
+    /// Feeds a chunk and returns `(thinking_delta, content_delta)`.
+    pub fn feed(&mut self, chunk: &str) -> (String, String) {
+        if chunk.is_empty() {
+            return (String::new(), String::new());
+        }
+        let text = std::mem::take(&mut self.buffer) + chunk;
+        let mut thinking = String::new();
+        let mut content = String::new();
+        let mut i = 0;
+        while i < text.len() {
+            if self.tags_done {
+                content.push_str(&text[i..]);
+                break;
+            }
+            let rest = &text[i..];
+            if rest.starts_with('<') {
+                let can_open = !self.leading_only || !self.text_seen;
+                if can_open && rest.starts_with(OPEN_TAG) {
+                    self.in_thinking = true;
+                    i += OPEN_TAG.len();
+                    continue;
+                }
+                if can_open && rest.starts_with(HY3_OPEN_TAG) {
+                    self.in_thinking = true;
+                    i += HY3_OPEN_TAG.len();
+                    continue;
+                }
+                if rest.starts_with(CLOSE_TAG) {
+                    self.close_thinking();
+                    i += CLOSE_TAG.len();
+                    continue;
+                }
+                if rest.starts_with(HY3_CLOSE_TAG) {
+                    self.close_thinking();
+                    i += HY3_CLOSE_TAG.len();
+                    continue;
+                }
+                if could_be_tag(rest) {
+                    self.buffer = rest.to_string();
+                    break;
+                }
+                self.text_seen = true;
+                if self.in_thinking {
+                    thinking.push('<');
+                } else {
+                    content.push('<');
+                    if self.leading_only {
+                        self.tags_done = true;
+                    }
+                }
+                i += 1;
+            } else {
+                let Some(c) = rest.chars().next() else {
+                    break;
+                };
+                if !is_space(c) {
+                    self.text_seen = true;
+                }
+                if self.in_thinking {
+                    thinking.push(c);
+                } else {
+                    content.push(c);
+                    if self.leading_only && self.text_seen {
+                        self.tags_done = true;
+                    }
+                }
+                i += c.len_utf8();
+            }
+        }
+        self.thinking_accumulated.push_str(&thinking);
+        if !content.is_empty() {
+            self.content_emitted = true;
+        }
+        (thinking, content)
+    }
+
+    fn close_thinking(&mut self) {
+        self.in_thinking = false;
+        self.close_seen = true;
+        if self.leading_only {
+            self.tags_done = true;
+        }
+    }
+
+    /// Flushes the withheld partial tag and recovers an unclosed block as content.
+    pub fn finish(&mut self, truncated: bool, has_tool_calls: bool) -> (String, String) {
+        let partial = std::mem::take(&mut self.buffer);
+        if !truncated
+            && !has_tool_calls
+            && self.in_thinking
+            && !self.close_seen
+            && !self.content_emitted
+            && !self.thinking_accumulated.is_empty()
+        {
+            self.content_emitted = true;
+            return (
+                String::new(),
+                format!("{}{partial}", self.thinking_accumulated),
+            );
+        }
+        if partial.is_empty() {
+            return (String::new(), String::new());
+        }
+        if self.in_thinking {
+            self.thinking_accumulated.push_str(&partial);
+            (partial, String::new())
+        } else {
+            self.content_emitted = true;
+            (String::new(), partial)
+        }
+    }
+}
+
+// A proper prefix of one of the four tags; the tags are ASCII, so byte length is char length.
+fn could_be_tag(text: &str) -> bool {
+    text.len() < HY3_CLOSE_TAG.len()
+        && [OPEN_TAG, CLOSE_TAG, HY3_OPEN_TAG, HY3_CLOSE_TAG]
+            .iter()
+            .any(|tag| text.len() < tag.len() && tag.starts_with(text))
+}
+```
+
+- [ ] **Step 3: Run the tests.**
+
+Run: `cd native && CARGO_BUILD_JOBS=2 cargo test -p omlx-parse --test golden_thinking`
+Expected: `test result: ok. 9 passed` (the chunking replay covers 2,016 recorded chunkings).
+
+- [ ] **Step 4: Lint.**
+
+Run: `cd native && cargo fmt -p omlx-parse --check && CARGO_BUILD_JOBS=2 cargo clippy -p omlx-parse --all-targets -- -D warnings`
+Expected: no output from fmt; clippy ends with `Finished` and no warnings.
+
+- [ ] **Step 5: Commit.**
+
+```bash
+git add native/crates/omlx-parse/src/lib.rs native/crates/omlx-parse/src/thinking.rs native/crates/omlx-parse/tests/golden_thinking.rs
+git commit -F - <<'MSG'
+feat: port the thinking parser to omlx-parse
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa
+MSG
+```
+
+---
+

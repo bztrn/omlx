@@ -1970,3 +1970,1977 @@ git commit -m "feat(engine): nn layers and single and batch KV caches
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
 ```
+
+### Task 4: Llama decoder
+
+**Model:** opus
+**Chain:** engine
+**Depends on:** 3
+
+**Files:**
+- Create: `native/engine/src/llama.h`, `native/engine/src/llama.cpp`
+- Modify: `native/engine/CMakeLists.txt` (one source), `native/engine/tests/CMakeLists.txt` (one test name)
+- Test: `native/engine/tests/test_llama.cpp`
+
+**Interfaces:**
+- Consumes: Task 2 `omlx::Error`, `omlx::json::{Value, parse}`, `tests/check.h` (`CHECK`, `CHECK_THROWS`, `golden_path`, `read_jsonl`, `tokens_of`, `floats_of`); Task 3 `omlx::nn::{Linear, Embedding, RMSNorm, RoPE, silu}`, `omlx::{LayerCache, KVCache, AttentionMask}`; Task 1 goldens `model/`, `model_untied/`, `logits.jsonl`.
+- Produces (used by Task 5):
+  - `struct omlx::LlamaConfig` with `hidden_size, num_hidden_layers, intermediate_size, num_attention_heads, num_key_value_heads, head_dim, vocab_size` (int), `rms_norm_eps, rope_theta (10000), rope_scale (1)` (float), `rope_traditional (false), tie_word_embeddings (true), attention_bias (false), mlp_bias (false)` (bool) and `static LlamaConfig from_json(const json::Value&)`. Defaults follow `mlx_lm.models.llama.ModelArgs`: `num_key_value_heads = num_attention_heads`, `head_dim = hidden_size / num_attention_heads`. `OMLX_E_INVALID` for a missing or malformed field (message `config.json: missing <key>` / `config.json: bad value for <key>`); `OMLX_UNSUPPORTED` for `model_type` other than `llama` (message `model_type <t> is not supported`), a `quantization` entry, a `layer_types` entry other than `full_attention`, or a `rope_scaling` type other than `default`/`linear`.
+  - `class omlx::LlamaModel`: `static LlamaModel load(const std::string& model_dir)` (reads `config.json` and every `model*.safetensors` in sorted order, drops `self_attn.rotary_emb.inv_freq`, ignores `lm_head.weight` when tied, rejects a missing, misshaped or unexpected weight with `OMLX_E_INVALID`, and non-float weights with `OMLX_UNSUPPORTED`); `const LlamaConfig& config() const`; `mx::Dtype dtype() const` (the embedding dtype, which the KV cache inherits); `mx::array forward(const mx::array& tokens, const std::vector<LayerCache*>& caches) const` (tokens `[B, L]` int32 or uint32, one cache per layer, returns logits `[B, L, vocab]`; the mask comes from the first layer's cache).
+
+- [ ] **Step 1: Write the failing test**
+
+Create `native/engine/tests/test_llama.cpp`. `logits_match_mlx_lm` compares 18 logit rows (2 prefill rows and 2 x 8 cached decode steps, both models) within 1e-4; `sharded_weights_load_like_one_file` covers Review Focus item 2:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+
+#include "check.h"
+#include "llama.h"
+
+namespace mx = mlx::core;
+using omlx::KVCache;
+using omlx::LayerCache;
+using omlx::LlamaConfig;
+using omlx::LlamaModel;
+
+static const char* kBase =
+    "\"hidden_size\": 32, \"num_hidden_layers\": 2, \"intermediate_size\": 64,"
+    " \"num_attention_heads\": 4, \"rms_norm_eps\": 1e-05, \"vocab_size\": 64";
+
+static LlamaConfig config_of(const std::string& extra) {
+  return LlamaConfig::from_json(omlx::json::parse("{" + std::string(kBase) + extra + "}"));
+}
+
+static void config_defaults_match_mlx_lm() {
+  LlamaConfig c = config_of(", \"model_type\": \"llama\"");
+  CHECK(c.num_key_value_heads == 4);
+  CHECK(c.head_dim == 8);
+  CHECK(c.rope_theta == 10000.0f);
+  CHECK(c.rope_scale == 1.0f);
+  CHECK(!c.rope_traditional);
+  CHECK(c.tie_word_embeddings);
+  CHECK(!c.attention_bias);
+  CHECK(!c.mlp_bias);
+}
+
+static void config_reads_optional_fields() {
+  LlamaConfig c = config_of(
+      ", \"model_type\": \"llama\", \"num_key_value_heads\": 2, \"head_dim\": 6,"
+      " \"rope_theta\": 500.0, \"rope_traditional\": true, \"tie_word_embeddings\": false,"
+      " \"attention_bias\": true, \"mlp_bias\": true,"
+      " \"rope_scaling\": {\"type\": \"linear\", \"factor\": 4.0},"
+      " \"layer_types\": [\"full_attention\", \"full_attention\"]");
+  CHECK(c.num_key_value_heads == 2);
+  CHECK(c.head_dim == 6);
+  CHECK(c.rope_theta == 500.0f);
+  CHECK(c.rope_scale == 0.25f);
+  CHECK(c.rope_traditional);
+  CHECK(!c.tie_word_embeddings);
+  CHECK(c.attention_bias);
+  CHECK(c.mlp_bias);
+}
+
+static void config_rejects_what_the_decoder_cannot_run() {
+  CHECK_THROWS(config_of(""), OMLX_E_INVALID);
+  CHECK_THROWS(config_of(", \"model_type\": \"qwen3\""), OMLX_UNSUPPORTED);
+  CHECK_THROWS(config_of(", \"model_type\": \"llama\", \"quantization\": {\"bits\": 4}"),
+               OMLX_UNSUPPORTED);
+  CHECK_THROWS(config_of(", \"model_type\": \"llama\","
+                         " \"layer_types\": [\"full_attention\", \"sliding_attention\"]"),
+               OMLX_UNSUPPORTED);
+  CHECK_THROWS(config_of(", \"model_type\": \"llama\", \"rope_scaling\": {\"type\": \"yarn\"}"),
+               OMLX_UNSUPPORTED);
+  CHECK_THROWS(config_of(", \"model_type\": \"llama\", \"num_key_value_heads\": 3"),
+               OMLX_E_INVALID);
+  CHECK_THROWS(config_of(", \"model_type\": \"llama\", \"head_dim\": 7"), OMLX_E_INVALID);
+  CHECK_THROWS(LlamaConfig::from_json(omlx::json::parse(
+                   "{\"model_type\": \"llama\", \"hidden_size\": 0}")),
+               OMLX_E_INVALID);
+}
+
+static void load_rejects_a_directory_without_a_model() {
+  CHECK_THROWS(LlamaModel::load(golden_path("does-not-exist")), OMLX_E_INVALID);
+  CHECK_THROWS(LlamaModel::load(std::string(OMLX_GOLDEN_DIR)), OMLX_E_INVALID);
+}
+
+static std::vector<LayerCache*> pointers(std::vector<KVCache>& caches) {
+  std::vector<LayerCache*> out;
+  for (KVCache& c : caches) out.push_back(&c);
+  return out;
+}
+
+static mx::array token_row(const std::vector<uint32_t>& tokens) {
+  return mx::array(tokens.data(), {1, static_cast<int>(tokens.size())}, mx::uint32);
+}
+
+static double max_abs_diff(const mx::array& last_logits, const std::vector<float>& want) {
+  mx::array flat = mx::reshape(last_logits, {-1});
+  mx::eval(flat);
+  CHECK(flat.size() == want.size());
+  const float* got = flat.data<float>();
+  double worst = 0.0;
+  for (size_t i = 0; i < want.size(); ++i) {
+    worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+  }
+  return worst;
+}
+
+static mx::array last_position(const mx::array& logits) {
+  int len = logits.shape(1);
+  return mx::slice(logits, {0, len - 1, 0}, {1, len, logits.shape(2)});
+}
+
+static void logits_match_mlx_lm() {
+  size_t checked = 0;
+  for (const auto& record : read_jsonl("logits.jsonl")) {
+    LlamaModel model = LlamaModel::load(golden_path(record.find("model")->as_string()));
+    std::vector<KVCache> caches(static_cast<size_t>(model.config().num_hidden_layers));
+    if (record.find("case")->as_string() == "prefill") {
+      auto logits = model.forward(token_row(tokens_of(*record.find("tokens"))), pointers(caches));
+      CHECK(max_abs_diff(last_position(logits), floats_of(*record.find("logits"))) < 1e-4);
+      CHECK(caches[0].offset == 12);
+      ++checked;
+      continue;
+    }
+    mx::eval(model.forward(token_row(tokens_of(*record.find("prefill"))), pointers(caches)));
+    for (const auto& step : record.find("steps")->as_array()) {
+      uint32_t token = static_cast<uint32_t>(step.find("token")->as_number());
+      auto logits = model.forward(token_row({token}), pointers(caches));
+      CHECK(max_abs_diff(logits, floats_of(*step.find("logits"))) < 1e-4);
+      ++checked;
+    }
+  }
+  CHECK(checked == 18);
+}
+
+static void sharded_weights_load_like_one_file() {
+  namespace fs = std::filesystem;
+  fs::path dir = fs::temp_directory_path() / "omlx-engine-sharded";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  fs::copy_file(golden_path("model/config.json"), dir / "config.json");
+  std::ofstream(dir / "model.safetensors.index.json") << "{}";
+  std::unordered_map<std::string, mx::array> first;
+  std::unordered_map<std::string, mx::array> second;
+  for (auto& [name, value] : mx::load_safetensors(golden_path("model/model.safetensors")).first) {
+    (name.starts_with("model.layers.1.") ? second : first).insert_or_assign(name, value);
+  }
+  CHECK(first.size() == 11 && second.size() == 9);
+  mx::save_safetensors((dir / "model-00001-of-00002.safetensors").string(), first);
+  mx::save_safetensors((dir / "model-00002-of-00002.safetensors").string(), second);
+
+  LlamaModel whole = LlamaModel::load(golden_path("model"));
+  LlamaModel sharded = LlamaModel::load(dir.string());
+  std::vector<uint32_t> prompt = {3, 17, 42, 9};
+  std::vector<KVCache> a(2);
+  std::vector<KVCache> b(2);
+  auto want = whole.forward(token_row(prompt), pointers(a));
+  auto got = sharded.forward(token_row(prompt), pointers(b));
+  mx::eval({want, got});
+  CHECK(mx::array_equal(want, got).item<bool>());
+  fs::remove_all(dir);
+}
+
+int main() {
+  config_defaults_match_mlx_lm();
+  config_reads_optional_fields();
+  config_rejects_what_the_decoder_cannot_run();
+  load_rejects_a_directory_without_a_model();
+  logits_match_mlx_lm();
+  sharded_weights_load_like_one_file();
+  std::puts("test_llama ok");
+  return 0;
+}
+```
+
+In `native/engine/tests/CMakeLists.txt`, change the test list line to:
+
+```cmake
+foreach(name test_json test_kv_cache test_llama)
+```
+
+- [ ] **Step 2: Build to verify it fails**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && cmake -S native/engine -B native/engine/build/dev -G Ninja -DCMAKE_BUILD_TYPE=Debug && ninja -C native/engine/build/dev -j2`
+Expected: FAIL, `test_llama.cpp:9:10: fatal error: llama.h: No such file or directory`.
+
+- [ ] **Step 3: Implement the decoder**
+
+Create `native/engine/src/llama.h`:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "json.h"
+#include "kv_cache.h"
+#include "nn.h"
+
+namespace omlx {
+
+struct LlamaConfig {
+  int hidden_size = 0;
+  int num_hidden_layers = 0;
+  int intermediate_size = 0;
+  int num_attention_heads = 0;
+  int num_key_value_heads = 0;
+  int head_dim = 0;
+  int vocab_size = 0;
+  float rms_norm_eps = 0.0f;
+  float rope_theta = 10000.0f;
+  float rope_scale = 1.0f;
+  bool rope_traditional = false;
+  bool tie_word_embeddings = true;
+  bool attention_bias = false;
+  bool mlp_bias = false;
+
+  /**
+   * Reads a config.json document. Throws Error(OMLX_E_INVALID) for a missing
+   * or malformed field and Error(OMLX_UNSUPPORTED) for a model this decoder
+   * does not implement.
+   */
+  static LlamaConfig from_json(const json::Value& doc);
+};
+
+class LlamaModel {
+ public:
+  /** Loads config.json and model*.safetensors from a model directory. */
+  static LlamaModel load(const std::string& model_dir);
+
+  const LlamaConfig& config() const { return config_; }
+  mx::Dtype dtype() const { return embed_.weight.dtype(); }
+
+  /** Logits of shape [B, L, vocab] for int32 tokens [B, L]; one cache per layer. */
+  mx::array forward(const mx::array& tokens, const std::vector<LayerCache*>& caches) const;
+
+ private:
+  struct Block {
+    nn::Linear q_proj, k_proj, v_proj, o_proj;
+    nn::Linear gate_proj, down_proj, up_proj;
+    nn::RMSNorm input_norm, post_attention_norm;
+  };
+
+  LlamaModel(LlamaConfig config, nn::Embedding embed, std::vector<Block> blocks,
+             nn::RMSNorm norm, std::optional<nn::Linear> lm_head);
+
+  mx::array attention(const Block& block, const mx::array& x, const AttentionMask& mask,
+                      LayerCache& cache) const;
+
+  LlamaConfig config_;
+  nn::Embedding embed_;
+  std::vector<Block> blocks_;
+  nn::RMSNorm norm_;
+  std::optional<nn::Linear> lm_head_;
+  nn::RoPE rope_;
+  float scale_;
+};
+
+}  // namespace omlx
+```
+
+Create `native/engine/src/llama.cpp`. The block is pre-norm attention plus SwiGLU MLP; RoPE is applied through the cache (`cache.rope`) so a batch cache can rotate each row at its own offset; attention is `mx::fast::scaled_dot_product_attention` with scale `1/sqrt(head_dim)` and the cache's mask:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#include "llama.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
+
+#include "error.h"
+
+namespace omlx {
+
+namespace {
+
+using WeightMap = std::unordered_map<std::string, mx::array>;
+
+int required_int(const json::Value& doc, const char* key) {
+  const json::Value* v = doc.find(key);
+  if (!v) throw Error(OMLX_E_INVALID, std::string("config.json: missing ") + key);
+  double n = v->as_number();
+  if (n < 1.0 || n > 1e9 || n != std::floor(n)) {
+    throw Error(OMLX_E_INVALID, std::string("config.json: bad value for ") + key);
+  }
+  return static_cast<int>(n);
+}
+
+int optional_int(const json::Value& doc, const char* key, int fallback) {
+  const json::Value* v = doc.find(key);
+  if (!v || v->is_null()) return fallback;
+  return required_int(doc, key);
+}
+
+bool optional_bool(const json::Value& doc, const char* key, bool fallback) {
+  const json::Value* v = doc.find(key);
+  if (!v || v->is_null()) return fallback;
+  return v->as_bool();
+}
+
+float optional_float(const json::Value& doc, const char* key, float fallback) {
+  const json::Value* v = doc.find(key);
+  if (!v || v->is_null()) return fallback;
+  return static_cast<float>(v->as_number());
+}
+
+std::string read_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw Error(OMLX_E_INVALID, "cannot read " + path.string());
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
+
+mx::array take_weight(WeightMap& weights, const std::string& name, const mx::Shape& shape) {
+  auto it = weights.find(name);
+  if (it == weights.end()) throw Error(OMLX_E_INVALID, "missing weight " + name);
+  if (it->second.shape() != shape) {
+    throw Error(OMLX_E_INVALID, "weight " + name + " has an unexpected shape");
+  }
+  mx::array out = it->second;
+  weights.erase(it);
+  return out;
+}
+
+nn::Linear take_linear(WeightMap& weights, const std::string& prefix, int out_dims,
+                       int in_dims, bool bias) {
+  nn::Linear layer{take_weight(weights, prefix + ".weight", {out_dims, in_dims}), std::nullopt};
+  if (bias) layer.bias = take_weight(weights, prefix + ".bias", {out_dims});
+  return layer;
+}
+
+}  // namespace
+
+LlamaConfig LlamaConfig::from_json(const json::Value& doc) {
+  const json::Value* type = doc.find("model_type");
+  if (!type) throw Error(OMLX_E_INVALID, "config.json: missing model_type");
+  if (type->as_string() != "llama") {
+    throw Error(OMLX_UNSUPPORTED, "model_type " + type->as_string() + " is not supported");
+  }
+  if (doc.find("quantization")) {
+    throw Error(OMLX_UNSUPPORTED, "quantized weights are not supported");
+  }
+
+  LlamaConfig c;
+  c.hidden_size = required_int(doc, "hidden_size");
+  c.num_hidden_layers = required_int(doc, "num_hidden_layers");
+  c.intermediate_size = required_int(doc, "intermediate_size");
+  c.num_attention_heads = required_int(doc, "num_attention_heads");
+  c.vocab_size = required_int(doc, "vocab_size");
+  const json::Value* eps = doc.find("rms_norm_eps");
+  if (!eps) throw Error(OMLX_E_INVALID, "config.json: missing rms_norm_eps");
+  c.rms_norm_eps = static_cast<float>(eps->as_number());
+  c.num_key_value_heads = optional_int(doc, "num_key_value_heads", c.num_attention_heads);
+  c.head_dim = optional_int(doc, "head_dim", c.hidden_size / c.num_attention_heads);
+  c.rope_theta = optional_float(doc, "rope_theta", 10000.0f);
+  c.rope_traditional = optional_bool(doc, "rope_traditional", false);
+  c.tie_word_embeddings = optional_bool(doc, "tie_word_embeddings", true);
+  c.attention_bias = optional_bool(doc, "attention_bias", false);
+  c.mlp_bias = optional_bool(doc, "mlp_bias", false);
+
+  if (c.num_attention_heads % c.num_key_value_heads != 0) {
+    throw Error(OMLX_E_INVALID,
+                "config.json: num_attention_heads is not a multiple of num_key_value_heads");
+  }
+  if (c.head_dim % 2 != 0) throw Error(OMLX_E_INVALID, "config.json: head_dim must be even");
+
+  if (const json::Value* types = doc.find("layer_types"); types && !types->is_null()) {
+    for (const json::Value& t : types->as_array()) {
+      if (t.as_string() != "full_attention") {
+        throw Error(OMLX_UNSUPPORTED, "layer type " + t.as_string() + " is not supported");
+      }
+    }
+  }
+  if (const json::Value* scaling = doc.find("rope_scaling"); scaling && !scaling->is_null()) {
+    const json::Value* kind = scaling->find("type");
+    if (!kind || kind->is_null()) kind = scaling->find("rope_type");
+    std::string name = kind && !kind->is_null() ? kind->as_string() : "default";
+    if (name == "linear") {
+      const json::Value* factor = scaling->find("factor");
+      if (!factor) throw Error(OMLX_E_INVALID, "config.json: rope_scaling has no factor");
+      c.rope_scale = static_cast<float>(1.0 / factor->as_number());
+    } else if (name != "default") {
+      throw Error(OMLX_UNSUPPORTED, "rope_scaling type " + name + " is not supported");
+    }
+  }
+  return c;
+}
+
+LlamaModel::LlamaModel(LlamaConfig config, nn::Embedding embed, std::vector<Block> blocks,
+                       nn::RMSNorm norm, std::optional<nn::Linear> lm_head)
+    : config_(config),
+      embed_(std::move(embed)),
+      blocks_(std::move(blocks)),
+      norm_(std::move(norm)),
+      lm_head_(std::move(lm_head)),
+      rope_{config.head_dim, config.rope_traditional, config.rope_theta, config.rope_scale},
+      scale_(1.0f / std::sqrt(static_cast<float>(config.head_dim))) {}
+
+LlamaModel LlamaModel::load(const std::string& model_dir) {
+  namespace fs = std::filesystem;
+  fs::path dir(model_dir);
+  const LlamaConfig c = LlamaConfig::from_json(json::parse(read_file(dir / "config.json")));
+
+  std::vector<fs::path> files;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    std::string name = entry.path().filename().string();
+    if (name.starts_with("model") && name.ends_with(".safetensors")) {
+      files.push_back(entry.path());
+    }
+  }
+  if (files.empty()) throw Error(OMLX_E_INVALID, "no model*.safetensors in " + model_dir);
+  std::sort(files.begin(), files.end());
+
+  WeightMap weights;
+  std::vector<mx::array> loaded;
+  for (const fs::path& file : files) {
+    for (auto& [name, value] : mx::load_safetensors(file.string()).first) {
+      if (name.find("self_attn.rotary_emb.inv_freq") != std::string::npos) continue;
+      weights.insert_or_assign(name, value);
+      loaded.push_back(value);
+    }
+  }
+  mx::eval(loaded);
+  if (c.tie_word_embeddings) weights.erase("lm_head.weight");
+
+  const int h = c.hidden_size;
+  const int q_dims = c.num_attention_heads * c.head_dim;
+  const int kv_dims = c.num_key_value_heads * c.head_dim;
+  nn::Embedding embed{take_weight(weights, "model.embed_tokens.weight", {c.vocab_size, h})};
+  std::vector<Block> blocks;
+  for (int i = 0; i < c.num_hidden_layers; ++i) {
+    std::string p = "model.layers." + std::to_string(i);
+    blocks.push_back(Block{
+        take_linear(weights, p + ".self_attn.q_proj", q_dims, h, c.attention_bias),
+        take_linear(weights, p + ".self_attn.k_proj", kv_dims, h, c.attention_bias),
+        take_linear(weights, p + ".self_attn.v_proj", kv_dims, h, c.attention_bias),
+        take_linear(weights, p + ".self_attn.o_proj", h, q_dims, c.attention_bias),
+        take_linear(weights, p + ".mlp.gate_proj", c.intermediate_size, h, c.mlp_bias),
+        take_linear(weights, p + ".mlp.down_proj", h, c.intermediate_size, c.mlp_bias),
+        take_linear(weights, p + ".mlp.up_proj", c.intermediate_size, h, c.mlp_bias),
+        nn::RMSNorm{take_weight(weights, p + ".input_layernorm.weight", {h}), c.rms_norm_eps},
+        nn::RMSNorm{take_weight(weights, p + ".post_attention_layernorm.weight", {h}),
+                    c.rms_norm_eps},
+    });
+  }
+  nn::RMSNorm norm{take_weight(weights, "model.norm.weight", {h}), c.rms_norm_eps};
+  std::optional<nn::Linear> lm_head;
+  if (!c.tie_word_embeddings) lm_head = take_linear(weights, "lm_head", c.vocab_size, h, false);
+  if (!weights.empty()) {
+    throw Error(OMLX_E_INVALID, "unexpected weight " + weights.begin()->first);
+  }
+
+  mx::Dtype dtype = embed.weight.dtype();
+  if (dtype != mx::float32 && dtype != mx::float16 && dtype != mx::bfloat16) {
+    throw Error(OMLX_UNSUPPORTED, "weights must be float32, float16 or bfloat16");
+  }
+  return LlamaModel(c, std::move(embed), std::move(blocks), std::move(norm), std::move(lm_head));
+}
+
+mx::array LlamaModel::attention(const Block& block, const mx::array& x,
+                                const AttentionMask& mask, LayerCache& cache) const {
+  const int batch = x.shape(0);
+  const int len = x.shape(1);
+  auto split_heads = [&](const mx::array& a, int heads) {
+    return mx::transpose(mx::reshape(a, {batch, len, heads, -1}), {0, 2, 1, 3});
+  };
+  auto queries = split_heads(block.q_proj(x), config_.num_attention_heads);
+  auto keys = split_heads(block.k_proj(x), config_.num_key_value_heads);
+  auto values = split_heads(block.v_proj(x), config_.num_key_value_heads);
+
+  queries = cache.rope(rope_, queries);
+  keys = cache.rope(rope_, keys);
+  auto [all_keys, all_values] = cache.update_and_fetch(keys, values);
+
+  auto out = mx::fast::scaled_dot_product_attention(queries, all_keys, all_values, scale_, -1,
+                                                    mask.mode, mask.values);
+  out = mx::reshape(mx::transpose(out, {0, 2, 1, 3}), {batch, len, -1});
+  return block.o_proj(out);
+}
+
+mx::array LlamaModel::forward(const mx::array& tokens,
+                              const std::vector<LayerCache*>& caches) const {
+  auto h = embed_(tokens);
+  AttentionMask mask = caches.front()->make_mask(tokens.shape(1));
+  for (size_t i = 0; i < blocks_.size(); ++i) {
+    const Block& b = blocks_[i];
+    h = mx::add(h, attention(b, b.input_norm(h), mask, *caches[i]));
+    auto n = b.post_attention_norm(h);
+    h = mx::add(h, b.down_proj(mx::multiply(nn::silu(b.gate_proj(n)), b.up_proj(n))));
+  }
+  h = norm_(h);
+  return lm_head_ ? (*lm_head_)(h) : embed_.as_linear(h);
+}
+
+}  // namespace omlx
+```
+
+In `native/engine/CMakeLists.txt`, the library sources become:
+
+```cmake
+add_library(omlx_engine STATIC
+  src/error.cpp
+  src/json.cpp
+  src/kv_cache.cpp
+  src/llama.cpp
+  src/nn.cpp)
+```
+
+- [ ] **Step 4: Build and run the tests**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && cmake -S native/engine -B native/engine/build/dev -G Ninja -DCMAKE_BUILD_TYPE=Debug && ninja -C native/engine/build/dev -j2 && ctest --test-dir native/engine/build/dev --output-on-failure`
+Expected: `100% tests passed, 0 tests failed out of 3`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add native/engine/CMakeLists.txt native/engine/src native/engine/tests
+git commit -m "feat(engine): llama decoder loaded from config.json and safetensors
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 5: Decode batch and the C ABI core
+
+**Model:** opus
+**Chain:** engine
+**Depends on:** 4
+
+**Files:**
+- Create: `native/engine/src/batch.h`, `native/engine/src/batch.cpp`
+- Create: `native/engine/src/engine.cpp`
+- Modify: `native/engine/CMakeLists.txt` (two sources), `native/engine/tests/CMakeLists.txt` (the C11 check and one test name)
+- Test: `native/engine/tests/abi_c11.c`, `native/engine/tests/test_engine_parity.cpp`
+
+**Interfaces:**
+- Consumes: Task 2 `omlx_engine.h` (every declaration), `omlx::Error`, `omlx::guard`, `omlx::last_error`; Task 3 `omlx::KVCache`, `omlx::BatchKVCache` (`from_single`, `extend`, `filter`, `extract`, public `offset`), `omlx::LayerCache`; Task 4 `omlx::LlamaModel` (`load`, `config`, `dtype`, `forward`), `omlx::LlamaConfig`; Task 1 goldens `greedy.jsonl`, `sampled.jsonl`, `batch.jsonl`.
+- Produces:
+  - `struct omlx::SeqState { uint32_t max_tokens; float temperature; std::vector<uint32_t> stop_tokens; std::optional<mx::array> key; std::vector<KVCache> cache; uint32_t generated; }`.
+  - `class omlx::DecodeBatch` with `explicit DecodeBatch(const LlamaModel&)`, `size()`, `void insert(uint64_t uid, SeqState*, uint32_t last_token)`, `void step(std::vector<StepEvent>&)`, `void remove(uint64_t uid)`; `struct omlx::StepEvent { uint64_t uid; uint32_t token; uint32_t finish; uint32_t cache_tokens; const float* logprobs; }`. Semantics of mlx-lm's `GenerationBatch`: `insert` runs `last_token` through the model on the row's own cache, samples the row's first token and appends the row; `step` returns, for each row, the token sampled by the previous call, feeds it to the model for the whole batch at once and samples the next tokens (asynchronously evaluated), then finishes rows with `LENGTH` when `generated >= max_tokens` and with `STOP` when the token is a stop token (STOP wins when both hold); finished and removed rows get their cache back through `BatchKVCache::extract`. Greedy rows use argmax; a row with `temperature > 0` splits its key (`key, sub = split(key)`) and draws `categorical(logprobs / T, sub)`.
+  - In `src/engine.cpp`: the opaque structs `omlx_engine { std::thread::id thread; LlamaModel model; DecodeBatch batch; std::unordered_map<uint64_t, omlx_seq*> rows; uint64_t next_uid; size_t live_seqs; std::vector<StepEvent> events; }` and `omlx_seq { omlx_engine* engine; SeqState state; bool attached; }`, the anonymous-namespace helpers `require_struct`, `require`, `require_thread`, `require_detached`, `dtype_code`, `cache_tokens`, `layer_pointers`, `ensure_cache`, and these ABI functions: `omlx_abi_version`, `omlx_last_error`, `omlx_rt_init`, `omlx_rt_memory`, `omlx_engine_load`, `omlx_engine_describe`, `omlx_engine_free`, `omlx_seq_new`, `omlx_seq_free`, `omlx_prefill`, `omlx_batch_insert`, `omlx_decode_step`, `omlx_batch_remove`. Uids count from 0 per engine. The error messages are exact and tested later: `"<struct> is null"`, `"<struct> has a struct_size that is too small"`, `"called from a thread that is not the engine thread"`, `"sequence is in the decode batch"`, `"sequences of this engine are still alive"`, `"max_tokens must be greater than 0"`, `"temperature must not be negative"`, `"prefill needs at least one token"`, `"token is out of range"`, `"sequence belongs to another engine"`, `"event buffer is smaller than the batch"`, `"uid is not in the decode batch"`.
+  - Task 6 adds `struct omlx_payload` and the four cache functions to the same file (between the `omlx_seq` struct and `namespace {`, and before `}  // extern "C"`).
+
+- [ ] **Step 1: Write the failing tests**
+
+Create `native/engine/tests/abi_c11.c` (the header must compile as C11 with `-Wpedantic -Werror`; `engine.cpp` compiles it as C++20):
+
+```c
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "omlx_engine.h"
+
+_Static_assert(sizeof(omlx_status) == 4, "omlx_status is 32 bits");
+_Static_assert(offsetof(omlx_token_event, struct_size) == 0, "struct_size comes first");
+
+int main(void) { return omlx_abi_version() == OMLX_ENGINE_ABI_VERSION ? 0 : 1; }
+```
+
+Create `native/engine/tests/test_engine_parity.cpp`. `staggered_batch_matches_mlx_lm` replays all 84 calls of `batch.jsonl` (80 with events, up to 3 rows, inserts at calls 0, 3, 7, 45, 46, a remove at call 40, STOP at call 55, LENGTH at calls 33, 58, 80); `mixed_greedy_and_sampled_rows_keep_their_own_tokens` covers Review Focus item 1:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#include <cmath>
+#include <map>
+#include <string>
+
+#include "check.h"
+#include "omlx_engine.h"
+
+using omlx::json::Value;
+
+#define CHECK_OK(call)                                                            \
+  do {                                                                            \
+    omlx_status status_ = (call);                                                 \
+    if (status_ != OMLX_OK) {                                                     \
+      std::fprintf(stderr, "%s:%d: %s returned %d: %s\n", __FILE__, __LINE__, #call, \
+                   status_, omlx_last_error());                                   \
+      std::exit(1);                                                               \
+    }                                                                             \
+  } while (0)
+
+static omlx_engine* load_engine(const std::string& name) {
+  std::string dir = golden_path(name);
+  omlx_load_params params{sizeof(omlx_load_params), 0, dir.c_str()};
+  omlx_engine* engine = nullptr;
+  CHECK_OK(omlx_engine_load(&params, &engine));
+  return engine;
+}
+
+static omlx_seq* new_seq(omlx_engine* engine, uint32_t max_tokens,
+                         const std::vector<uint32_t>& stop = {}, float temperature = 0.0f,
+                         uint64_t seed = 0) {
+  omlx_seq_params params{sizeof(omlx_seq_params), max_tokens, temperature, 0, seed,
+                         stop.data(), stop.size()};
+  omlx_seq* seq = nullptr;
+  CHECK_OK(omlx_seq_new(engine, &params, &seq));
+  return seq;
+}
+
+/** Prefills all but the last prompt token and inserts the sequence with the last one. */
+static uint64_t start(omlx_engine* engine, omlx_seq* seq, const std::vector<uint32_t>& prompt) {
+  if (prompt.size() > 1) {
+    omlx_prefill_result result{sizeof(omlx_prefill_result), 0};
+    CHECK_OK(omlx_prefill(seq, prompt.data(), prompt.size() - 1, &result));
+    CHECK(result.cache_tokens == prompt.size() - 1);
+  }
+  uint64_t uid = 0;
+  CHECK_OK(omlx_batch_insert(engine, seq, prompt.back(), &uid));
+  return uid;
+}
+
+static std::vector<omlx_token_event> step(omlx_engine* engine) {
+  std::vector<omlx_token_event> events(8);
+  size_t n = 0;
+  CHECK_OK(omlx_decode_step(engine, events.data(), events.size(), &n));
+  events.resize(n);
+  return events;
+}
+
+static uint32_t finish_code(const Value& v) {
+  if (v.is_null()) return OMLX_FINISH_NONE;
+  return v.as_string() == "stop" ? OMLX_FINISH_STOP : OMLX_FINISH_LENGTH;
+}
+
+static void greedy_matches_mlx_lm() {
+  Value golden = read_jsonl("greedy.jsonl").at(0);
+  std::vector<uint32_t> prompt = tokens_of(*golden.find("prompt"));
+  std::vector<uint32_t> want = tokens_of(*golden.find("tokens"));
+  const auto& want_logprobs = golden.find("logprobs")->as_array();
+  CHECK(want.size() == 80);
+  CHECK(want_logprobs.size() == 4);
+
+  omlx_engine* engine = load_engine("model");
+  omlx_seq* seq = new_seq(engine, 80);
+  uint64_t uid = start(engine, seq, prompt);
+  for (size_t i = 0; i < want.size(); ++i) {
+    auto events = step(engine);
+    CHECK(events.size() == 1);
+    CHECK(events[0].struct_size == sizeof(omlx_token_event));
+    CHECK(events[0].uid == uid);
+    CHECK(events[0].token == want[i]);
+    CHECK(events[0].cache_tokens == prompt.size() + i + 1);
+    CHECK(events[0].finish == (i + 1 == want.size() ? OMLX_FINISH_LENGTH : OMLX_FINISH_NONE));
+    if (i < want_logprobs.size()) {
+      std::vector<float> expected = floats_of(want_logprobs[i]);
+      CHECK(expected.size() == 64);
+      for (size_t t = 0; t < expected.size(); ++t) {
+        CHECK(std::fabs(events[0].logprobs[t] - expected[t]) < 1e-4f);
+      }
+    }
+  }
+  CHECK(step(engine).empty());
+  CHECK_OK(omlx_seq_free(seq));
+  CHECK_OK(omlx_engine_free(engine));
+}
+
+static void staggered_batch_matches_mlx_lm() {
+  std::map<uint64_t, std::vector<uint32_t>> prompts;
+  std::map<uint64_t, omlx_seq*> seqs;
+  omlx_engine* engine = load_engine("model");
+  size_t calls = 0;
+  size_t steps_with_events = 0;
+  size_t widest = 0;
+
+  for (const Value& record : read_jsonl("batch.jsonl")) {
+    if (record.find("record")->as_string() == "sequence") {
+      uint64_t uid = static_cast<uint64_t>(record.find("uid")->as_number());
+      prompts[uid] = tokens_of(*record.find("prompt"));
+      seqs[uid] = new_seq(engine, static_cast<uint32_t>(record.find("max_tokens")->as_number()),
+                          tokens_of(*record.find("stop_tokens")));
+      continue;
+    }
+    for (uint32_t uid : tokens_of(*record.find("remove"))) {
+      omlx_seq* detached = nullptr;
+      CHECK_OK(omlx_batch_remove(engine, uid, &detached));
+      CHECK(detached == seqs[uid]);
+    }
+    auto events = step(engine);
+    const auto& want = record.find("events")->as_array();
+    CHECK(events.size() == want.size());
+    for (size_t i = 0; i < want.size(); ++i) {
+      CHECK(events[i].uid == static_cast<uint64_t>(want[i].find("uid")->as_number()));
+      CHECK(events[i].token == static_cast<uint32_t>(want[i].find("token")->as_number()));
+      CHECK(events[i].finish == finish_code(*want[i].find("finish")));
+    }
+    for (uint32_t uid : tokens_of(*record.find("insert"))) {
+      CHECK(start(engine, seqs[uid], prompts[uid]) == uid);
+    }
+    ++calls;
+    steps_with_events += events.empty() ? 0 : 1;
+    widest = std::max(widest, events.size());
+  }
+  CHECK(calls == 84);
+  CHECK(steps_with_events == 80);
+  CHECK(widest == 3);
+  for (auto& [uid, seq] : seqs) CHECK_OK(omlx_seq_free(seq));
+  CHECK_OK(omlx_engine_free(engine));
+}
+
+static void seeded_temperature_matches_the_reference_key_chain() {
+  Value golden = read_jsonl("sampled.jsonl").at(0);
+  std::vector<uint32_t> prompt = tokens_of(*golden.find("prompt"));
+  std::vector<uint32_t> want = tokens_of(*golden.find("tokens"));
+  CHECK(want.size() == 40);
+
+  omlx_engine* engine = load_engine("model");
+  for (int run = 0; run < 2; ++run) {
+    omlx_seq* seq = new_seq(engine, 40, {},
+                            static_cast<float>(golden.find("temperature")->as_number()),
+                            static_cast<uint64_t>(golden.find("seed")->as_number()));
+    start(engine, seq, prompt);
+    for (uint32_t token : want) {
+      auto events = step(engine);
+      CHECK(events.size() == 1);
+      CHECK(events[0].token == token);
+    }
+    CHECK_OK(omlx_seq_free(seq));
+  }
+  CHECK_OK(omlx_engine_free(engine));
+}
+
+static void mixed_greedy_and_sampled_rows_keep_their_own_tokens() {
+  Value greedy = read_jsonl("greedy.jsonl").at(0);
+  Value sampled = read_jsonl("sampled.jsonl").at(0);
+  std::vector<uint32_t> greedy_want = tokens_of(*greedy.find("tokens"));
+  std::vector<uint32_t> sampled_want = tokens_of(*sampled.find("tokens"));
+
+  omlx_engine* engine = load_engine("model");
+  omlx_seq* g = new_seq(engine, 80);
+  omlx_seq* s = new_seq(engine, 40, {}, static_cast<float>(sampled.find("temperature")->as_number()),
+                        static_cast<uint64_t>(sampled.find("seed")->as_number()));
+  uint64_t greedy_uid = start(engine, g, tokens_of(*greedy.find("prompt")));
+  uint64_t sampled_uid = start(engine, s, tokens_of(*sampled.find("prompt")));
+  std::vector<uint32_t> greedy_got;
+  std::vector<uint32_t> sampled_got;
+  for (size_t i = 0; i < greedy_want.size(); ++i) {
+    for (const omlx_token_event& e : step(engine)) {
+      (e.uid == greedy_uid ? greedy_got : sampled_got).push_back(e.token);
+      CHECK(e.uid == greedy_uid || e.uid == sampled_uid);
+    }
+  }
+  CHECK(greedy_got == greedy_want);
+  CHECK(sampled_got == sampled_want);
+  CHECK_OK(omlx_seq_free(g));
+  CHECK_OK(omlx_seq_free(s));
+  CHECK_OK(omlx_engine_free(engine));
+}
+
+int main() {
+  greedy_matches_mlx_lm();
+  staggered_batch_matches_mlx_lm();
+  seeded_temperature_matches_the_reference_key_chain();
+  mixed_greedy_and_sampled_rows_keep_their_own_tokens();
+  std::puts("test_engine_parity ok");
+  return 0;
+}
+```
+
+Replace `native/engine/tests/CMakeLists.txt` with:
+
+```cmake
+# SPDX-License-Identifier: Apache-2.0
+set(OMLX_GOLDEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/conformance/goldens/unit/engine"
+    CACHE PATH "Directory that holds the engine goldens")
+
+add_executable(abi_c11 abi_c11.c)
+target_link_libraries(abi_c11 PRIVATE omlx_engine)
+target_compile_options(abi_c11 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME abi_c11 COMMAND abi_c11)
+
+foreach(name test_json test_kv_cache test_llama test_engine_parity)
+  add_executable(${name} ${name}.cpp)
+  target_link_libraries(${name} PRIVATE omlx_engine)
+  target_include_directories(${name} PRIVATE ../src)
+  target_compile_definitions(${name} PRIVATE OMLX_GOLDEN_DIR="${OMLX_GOLDEN_DIR}")
+  target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME ${name} COMMAND ${name})
+endforeach()
+```
+
+- [ ] **Step 2: Build to verify it fails**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && cmake -S native/engine -B native/engine/build/dev -G Ninja -DCMAKE_BUILD_TYPE=Debug && ninja -C native/engine/build/dev -j2 -k 0`
+Expected: FAIL at link time: `abi_c11.c:7: undefined reference to 'omlx_abi_version'` and `undefined reference to 'omlx_engine_load'` (and the other ABI functions) from `test_engine_parity.cpp`.
+
+- [ ] **Step 3: Implement the decode batch**
+
+Create `native/engine/src/batch.h`:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include "kv_cache.h"
+#include "llama.h"
+
+namespace omlx {
+
+/** Per-sequence state that travels with a row through the decode batch. */
+struct SeqState {
+  uint32_t max_tokens = 0;
+  float temperature = 0.0f;
+  std::vector<uint32_t> stop_tokens;
+  std::optional<mx::array> key;
+  std::vector<KVCache> cache;
+  uint32_t generated = 0;
+};
+
+struct StepEvent {
+  uint64_t uid;
+  uint32_t token;
+  uint32_t finish;
+  uint32_t cache_tokens;
+  const float* logprobs;
+};
+
+/**
+ * The rows that are decoding. Mirrors mlx-lm's GenerationBatch: every row has
+ * one sampled token that the next step returns and feeds to the model.
+ */
+class DecodeBatch {
+ public:
+  explicit DecodeBatch(const LlamaModel& model) : model_(model) {}
+
+  size_t size() const { return rows_.size(); }
+
+  /** Takes the cache out of seq, feeds last_token and samples the first token. */
+  void insert(uint64_t uid, SeqState* seq, uint32_t last_token);
+  /** One step for all rows. Finished rows leave the batch with their cache restored. */
+  void step(std::vector<StepEvent>& events);
+  /** Takes the row out; its cache goes back to its sequence. uid must be in the batch. */
+  void remove(uint64_t uid);
+
+ private:
+  struct Row {
+    uint64_t uid;
+    SeqState* seq;
+  };
+
+  mx::array sample(const std::vector<Row>& rows, const mx::array& logprobs) const;
+  void detach(int row);
+  void keep_rows(const std::vector<int>& keep);
+
+  const LlamaModel& model_;
+  std::vector<Row> rows_;
+  std::vector<BatchKVCache> cache_;
+  std::optional<mx::array> next_tokens_;
+  std::vector<mx::array> next_logprobs_;
+  std::vector<mx::array> current_logprobs_;
+};
+
+}  // namespace omlx
+```
+
+Create `native/engine/src/batch.cpp`. Order matters for parity with `BatchGenerator`: the next step's tokens are computed and queued with `mx::async_eval` before the current tokens are read back, and a finished row is detached before `keep_rows` filters the batch:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#include "batch.h"
+
+#include <algorithm>
+
+#include "omlx_engine.h"
+
+namespace omlx {
+
+namespace {
+
+std::vector<LayerCache*> layer_pointers(std::vector<BatchKVCache>& caches) {
+  std::vector<LayerCache*> out;
+  for (BatchKVCache& c : caches) out.push_back(&c);
+  return out;
+}
+
+std::vector<mx::array> split_rows(const mx::array& a) {
+  std::vector<mx::array> out;
+  for (int r = 0; r < a.shape(0); ++r) out.push_back(mx::take(a, r, 0));
+  return out;
+}
+
+}  // namespace
+
+mx::array DecodeBatch::sample(const std::vector<Row>& rows, const mx::array& logprobs) const {
+  bool all_greedy = std::all_of(rows.begin(), rows.end(),
+                                [](const Row& r) { return r.seq->temperature == 0.0f; });
+  if (all_greedy) return mx::argmax(logprobs, -1);
+
+  std::vector<mx::array> picks;
+  for (size_t r = 0; r < rows.size(); ++r) {
+    SeqState& seq = *rows[r].seq;
+    int row = static_cast<int>(r);
+    auto lp = mx::slice(logprobs, {row, 0}, {row + 1, logprobs.shape(1)});
+    if (seq.temperature == 0.0f) {
+      picks.push_back(mx::argmax(lp, -1));
+      continue;
+    }
+    auto [next_key, sub_key] = mx::random::split(*seq.key);
+    seq.key = next_key;
+    auto scaled = mx::multiply(lp, mx::array(1.0f / seq.temperature));
+    picks.push_back(mx::random::categorical(scaled, -1, sub_key));
+  }
+  return mx::concatenate(picks, 0);
+}
+
+void DecodeBatch::insert(uint64_t uid, SeqState* seq, uint32_t last_token) {
+  std::vector<BatchKVCache> sub;
+  for (const KVCache& c : seq->cache) sub.push_back(BatchKVCache::from_single(c));
+  seq->cache.clear();
+
+  std::vector<Row> rows = {Row{uid, seq}};
+  int32_t token = static_cast<int32_t>(last_token);
+  auto inputs = mx::array(&token, {1, 1}, mx::int32);
+  auto logits = model_.forward(inputs, layer_pointers(sub));
+  logits = mx::squeeze(logits, 1);
+  auto logprobs = mx::subtract(logits, mx::logsumexp(logits, -1, true));
+  auto sampled = sample(rows, logprobs);
+
+  std::vector<mx::array> pending = {sampled, logprobs};
+  if (seq->key) pending.push_back(*seq->key);
+  mx::async_eval(pending);
+
+  if (rows_.empty()) {
+    cache_ = std::move(sub);
+    next_tokens_ = sampled;
+  } else {
+    for (size_t l = 0; l < cache_.size(); ++l) cache_[l].extend(sub[l]);
+    next_tokens_ = mx::concatenate({*next_tokens_, sampled}, 0);
+  }
+  next_logprobs_.push_back(mx::take(logprobs, 0, 0));
+  rows_.push_back(rows[0]);
+}
+
+void DecodeBatch::step(std::vector<StepEvent>& events) {
+  events.clear();
+  if (rows_.empty()) return;
+
+  auto current_tokens = *next_tokens_;
+  current_logprobs_ = std::move(next_logprobs_);
+
+  auto logits = model_.forward(mx::expand_dims(current_tokens, 1), layer_pointers(cache_));
+  logits = mx::squeeze(logits, 1);
+  auto logprobs = mx::subtract(logits, mx::logsumexp(logits, -1, true));
+  next_tokens_ = sample(rows_, logprobs);
+  next_logprobs_ = split_rows(logprobs);
+
+  std::vector<mx::array> pending = {*next_tokens_};
+  pending.insert(pending.end(), next_logprobs_.begin(), next_logprobs_.end());
+  for (const Row& r : rows_) {
+    if (r.seq->key) pending.push_back(*r.seq->key);
+  }
+  mx::async_eval(pending);
+
+  std::vector<mx::array> ready = {current_tokens};
+  ready.insert(ready.end(), current_logprobs_.begin(), current_logprobs_.end());
+  mx::eval(ready);
+
+  auto tokens = mx::astype(current_tokens, mx::uint32);
+  mx::eval(tokens);
+  const uint32_t* host = tokens.data<uint32_t>();
+
+  std::vector<int> keep;
+  for (size_t r = 0; r < rows_.size(); ++r) {
+    SeqState& seq = *rows_[r].seq;
+    uint32_t token = host[r];
+    seq.generated += 1;
+    uint32_t finish = OMLX_FINISH_NONE;
+    if (seq.generated >= seq.max_tokens) finish = OMLX_FINISH_LENGTH;
+    if (std::find(seq.stop_tokens.begin(), seq.stop_tokens.end(), token) !=
+        seq.stop_tokens.end()) {
+      finish = OMLX_FINISH_STOP;
+    }
+    events.push_back(StepEvent{rows_[r].uid, token, finish,
+                               static_cast<uint32_t>(cache_.front().offset[r]),
+                               current_logprobs_[r].data<float>()});
+    if (finish == OMLX_FINISH_NONE) {
+      keep.push_back(static_cast<int>(r));
+    } else {
+      detach(static_cast<int>(r));
+    }
+  }
+  if (keep.size() < rows_.size()) keep_rows(keep);
+}
+
+void DecodeBatch::remove(uint64_t uid) {
+  auto it = std::find_if(rows_.begin(), rows_.end(),
+                         [uid](const Row& r) { return r.uid == uid; });
+  int row = static_cast<int>(it - rows_.begin());
+  detach(row);
+  std::vector<int> keep;
+  for (int r = 0; r < static_cast<int>(rows_.size()); ++r) {
+    if (r != row) keep.push_back(r);
+  }
+  keep_rows(keep);
+}
+
+void DecodeBatch::detach(int row) {
+  SeqState& seq = *rows_[row].seq;
+  std::vector<mx::array> state;
+  for (const BatchKVCache& c : cache_) {
+    seq.cache.push_back(c.extract(row));
+    state.push_back(*seq.cache.back().keys);
+    state.push_back(*seq.cache.back().values);
+  }
+  mx::eval(state);
+}
+
+void DecodeBatch::keep_rows(const std::vector<int>& keep) {
+  if (keep.empty()) {
+    rows_.clear();
+    cache_.clear();
+    next_tokens_.reset();
+    next_logprobs_.clear();
+    return;
+  }
+  std::vector<Row> rows;
+  std::vector<mx::array> logprobs;
+  for (int r : keep) {
+    rows.push_back(rows_[r]);
+    logprobs.push_back(next_logprobs_[r]);
+  }
+  rows_ = std::move(rows);
+  next_logprobs_ = std::move(logprobs);
+  for (BatchKVCache& c : cache_) c.filter(keep);
+  next_tokens_ = mx::take(*next_tokens_, mx::array(keep.data(), {static_cast<int>(keep.size())},
+                                                 mx::int32), 0);
+}
+
+}  // namespace omlx
+```
+
+- [ ] **Step 4: Implement the ABI core**
+
+Create `native/engine/src/engine.cpp`. Every exported function body runs inside `omlx::guard`, so no exception crosses; every function that takes an engine or a sequence calls `require_thread` first, before it reads any other argument:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "batch.h"
+#include "error.h"
+#include "llama.h"
+#include "omlx_engine.h"
+
+namespace mx = mlx::core;
+using omlx::Error;
+
+struct omlx_engine {
+  explicit omlx_engine(omlx::LlamaModel m)
+      : thread(std::this_thread::get_id()), model(std::move(m)), batch(model) {}
+
+  std::thread::id thread;
+  omlx::LlamaModel model;
+  omlx::DecodeBatch batch;
+  std::unordered_map<uint64_t, omlx_seq*> rows;
+  uint64_t next_uid = 0;
+  size_t live_seqs = 0;
+  std::vector<omlx::StepEvent> events;
+};
+
+struct omlx_seq {
+  omlx_engine* engine;
+  omlx::SeqState state;
+  bool attached = false;
+};
+
+namespace {
+
+template <typename T>
+void require_struct(const T* p, const char* what) {
+  if (!p) throw Error(OMLX_E_INVALID, std::string(what) + " is null");
+  if (p->struct_size < sizeof(T)) {
+    throw Error(OMLX_E_INVALID, std::string(what) + " has a struct_size that is too small");
+  }
+}
+
+void require(bool ok, const char* message) {
+  if (!ok) throw Error(OMLX_E_INVALID, message);
+}
+
+void require_thread(const omlx_engine* engine) {
+  if (!engine) throw Error(OMLX_E_INVALID, "engine is null");
+  if (engine->thread != std::this_thread::get_id()) {
+    throw Error(OMLX_E_WRONG_THREAD, "called from a thread that is not the engine thread");
+  }
+}
+
+void require_detached(const omlx_seq* seq) {
+  if (!seq) throw Error(OMLX_E_INVALID, "sequence is null");
+  require_thread(seq->engine);
+  require(!seq->attached, "sequence is in the decode batch");
+}
+
+uint32_t dtype_code(mx::Dtype dtype) {
+  if (dtype == mx::float16) return OMLX_DTYPE_FLOAT16;
+  if (dtype == mx::bfloat16) return OMLX_DTYPE_BFLOAT16;
+  return OMLX_DTYPE_FLOAT32;
+}
+
+uint32_t cache_tokens(const omlx_seq* seq) {
+  return seq->state.cache.empty() ? 0u : static_cast<uint32_t>(seq->state.cache.front().offset);
+}
+
+std::vector<omlx::LayerCache*> layer_pointers(std::vector<omlx::KVCache>& caches) {
+  std::vector<omlx::LayerCache*> out;
+  for (omlx::KVCache& c : caches) out.push_back(&c);
+  return out;
+}
+
+void ensure_cache(omlx_seq* seq) {
+  if (seq->state.cache.empty()) {
+    seq->state.cache.resize(static_cast<size_t>(seq->engine->model.config().num_hidden_layers));
+  }
+}
+
+}  // namespace
+
+extern "C" {
+
+uint32_t omlx_abi_version(void) { return OMLX_ENGINE_ABI_VERSION; }
+
+const char* omlx_last_error(void) { return omlx::last_error(); }
+
+omlx_status omlx_rt_init(const omlx_rt_config* cfg) {
+  return omlx::guard([&] {
+    require_struct(cfg, "omlx_rt_config");
+    if (cfg->memory_limit_bytes) mx::set_memory_limit(cfg->memory_limit_bytes);
+    if (cfg->cache_limit_bytes) mx::set_cache_limit(cfg->cache_limit_bytes);
+  });
+}
+
+omlx_status omlx_rt_memory(omlx_memory_stats* out) {
+  return omlx::guard([&] {
+    require_struct(out, "omlx_memory_stats");
+    out->active_bytes = mx::get_active_memory();
+    out->cache_bytes = mx::get_cache_memory();
+    out->peak_bytes = mx::get_peak_memory();
+  });
+}
+
+omlx_status omlx_engine_load(const omlx_load_params* params, omlx_engine** out) {
+  return omlx::guard([&] {
+    require_struct(params, "omlx_load_params");
+    require(params->model_dir != nullptr, "model_dir is null");
+    require(out != nullptr, "out is null");
+    *out = new omlx_engine(omlx::LlamaModel::load(params->model_dir));
+  });
+}
+
+omlx_status omlx_engine_describe(const omlx_engine* engine, omlx_engine_info* out) {
+  return omlx::guard([&] {
+    require_thread(engine);
+    require_struct(out, "omlx_engine_info");
+    const omlx::LlamaConfig& c = engine->model.config();
+    mx::Dtype dtype = engine->model.dtype();
+    out->vocab_size = static_cast<uint32_t>(c.vocab_size);
+    out->num_layers = static_cast<uint32_t>(c.num_hidden_layers);
+    out->hidden_size = static_cast<uint32_t>(c.hidden_size);
+    out->num_kv_heads = static_cast<uint32_t>(c.num_key_value_heads);
+    out->head_dim = static_cast<uint32_t>(c.head_dim);
+    out->kv_dtype = dtype_code(dtype);
+    out->reserved = 0;
+    out->kv_bytes_per_token = 2ull * static_cast<uint64_t>(c.num_hidden_layers) *
+                              static_cast<uint64_t>(c.num_key_value_heads) *
+                              static_cast<uint64_t>(c.head_dim) * dtype.size();
+  });
+}
+
+omlx_status omlx_engine_free(omlx_engine* engine) {
+  return omlx::guard([&] {
+    require_thread(engine);
+    require(engine->live_seqs == 0, "sequences of this engine are still alive");
+    delete engine;
+  });
+}
+
+omlx_status omlx_seq_new(omlx_engine* engine, const omlx_seq_params* params, omlx_seq** out) {
+  return omlx::guard([&] {
+    require_thread(engine);
+    require_struct(params, "omlx_seq_params");
+    require(out != nullptr, "out is null");
+    require(params->max_tokens > 0, "max_tokens must be greater than 0");
+    require(params->temperature >= 0.0f, "temperature must not be negative");
+    require(params->n_stop_tokens == 0 || params->stop_tokens != nullptr, "stop_tokens is null");
+    auto seq = new omlx_seq{engine, {}, false};
+    seq->state.max_tokens = params->max_tokens;
+    seq->state.temperature = params->temperature;
+    seq->state.stop_tokens.assign(params->stop_tokens,
+                                  params->stop_tokens + params->n_stop_tokens);
+    if (params->temperature > 0.0f) seq->state.key = mx::random::key(params->seed);
+    engine->live_seqs += 1;
+    *out = seq;
+  });
+}
+
+omlx_status omlx_seq_free(omlx_seq* seq) {
+  return omlx::guard([&] {
+    require_detached(seq);
+    seq->engine->live_seqs -= 1;
+    delete seq;
+  });
+}
+
+omlx_status omlx_prefill(omlx_seq* seq, const uint32_t* tokens, size_t n_tokens,
+                         omlx_prefill_result* out) {
+  return omlx::guard([&] {
+    require_detached(seq);
+    require_struct(out, "omlx_prefill_result");
+    require(tokens != nullptr && n_tokens > 0, "prefill needs at least one token");
+    const uint32_t vocab = static_cast<uint32_t>(seq->engine->model.config().vocab_size);
+    for (size_t i = 0; i < n_tokens; ++i) require(tokens[i] < vocab, "token is out of range");
+    if (n_tokens > static_cast<size_t>(INT32_MAX) - cache_tokens(seq)) {
+      throw Error(OMLX_E_OVERFLOW, "sequence is too long");
+    }
+    ensure_cache(seq);
+    auto input = mx::array(tokens, {1, static_cast<int>(n_tokens)}, mx::uint32);
+    auto logits = seq->engine->model.forward(input, layer_pointers(seq->state.cache));
+    std::vector<mx::array> state;
+    for (const omlx::KVCache& c : seq->state.cache) {
+      state.push_back(*c.keys);
+      state.push_back(*c.values);
+    }
+    mx::eval(state);
+    out->cache_tokens = cache_tokens(seq);
+  });
+}
+
+omlx_status omlx_batch_insert(omlx_engine* engine, omlx_seq* seq, uint32_t last_token,
+                              uint64_t* uid_out) {
+  return omlx::guard([&] {
+    require_thread(engine);
+    require_detached(seq);
+    require(seq->engine == engine, "sequence belongs to another engine");
+    require(uid_out != nullptr, "uid_out is null");
+    require(last_token < static_cast<uint32_t>(engine->model.config().vocab_size),
+            "token is out of range");
+    ensure_cache(seq);
+    uint64_t uid = engine->next_uid;
+    engine->batch.insert(uid, &seq->state, last_token);
+    engine->next_uid += 1;
+    engine->rows.emplace(uid, seq);
+    seq->attached = true;
+    *uid_out = uid;
+  });
+}
+
+omlx_status omlx_decode_step(omlx_engine* engine, omlx_token_event* out, size_t cap,
+                             size_t* n_out) {
+  return omlx::guard([&] {
+    require_thread(engine);
+    require(n_out != nullptr, "n_out is null");
+    size_t rows = engine->batch.size();
+    *n_out = rows;
+    if (cap < rows) throw Error(OMLX_E_OVERFLOW, "event buffer is smaller than the batch");
+    require(out != nullptr || rows == 0, "out is null");
+    engine->batch.step(engine->events);
+    for (size_t i = 0; i < engine->events.size(); ++i) {
+      const omlx::StepEvent& e = engine->events[i];
+      out[i] = omlx_token_event{sizeof(omlx_token_event), e.token, e.uid, e.finish,
+                                e.cache_tokens, e.logprobs};
+      if (e.finish != OMLX_FINISH_NONE) {
+        auto row = engine->rows.find(e.uid);
+        row->second->attached = false;
+        engine->rows.erase(row);
+      }
+    }
+  });
+}
+
+omlx_status omlx_batch_remove(omlx_engine* engine, uint64_t uid, omlx_seq** detached_out) {
+  return omlx::guard([&] {
+    require_thread(engine);
+    require(detached_out != nullptr, "detached_out is null");
+    auto row = engine->rows.find(uid);
+    require(row != engine->rows.end(), "uid is not in the decode batch");
+    engine->batch.remove(uid);
+    row->second->attached = false;
+    *detached_out = row->second;
+    engine->rows.erase(row);
+  });
+}
+
+}  // extern "C"
+```
+
+In `native/engine/CMakeLists.txt`, the library sources become (final list):
+
+```cmake
+add_library(omlx_engine STATIC
+  src/batch.cpp
+  src/engine.cpp
+  src/error.cpp
+  src/json.cpp
+  src/kv_cache.cpp
+  src/llama.cpp
+  src/nn.cpp)
+```
+
+- [ ] **Step 5: Build and run the tests**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && cmake -S native/engine -B native/engine/build/dev -G Ninja -DCMAKE_BUILD_TYPE=Debug && ninja -C native/engine/build/dev -j2 && ctest --test-dir native/engine/build/dev --output-on-failure`
+Expected: `100% tests passed, 0 tests failed out of 5` (`abi_c11`, `test_json`, `test_kv_cache`, `test_llama`, `test_engine_parity`).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add native/engine/CMakeLists.txt native/engine/src native/engine/tests
+git commit -m "feat(engine): batched decode and the omlx_engine.h core
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
+
+### Task 6: Cache extract and restore, contract tests, sanitizers
+
+**Model:** opus
+**Chain:** engine
+**Depends on:** 5
+
+**Files:**
+- Modify: `native/engine/src/engine.cpp` (includes, `struct omlx_payload`, four ABI functions)
+- Modify: `native/engine/tests/CMakeLists.txt` (one test name)
+- Modify: `native/engine/tests/test_engine_parity.cpp` (restore parity test)
+- Test: `native/engine/tests/test_engine_contract.cpp`
+
+**Interfaces:**
+- Consumes: everything Task 5 put in `src/engine.cpp` (`require_detached`, `require_struct`, `require`, `dtype_code`, `cache_tokens`, `omlx_seq::state.cache`, `omlx::KVCache`), and in `tests/test_engine_parity.cpp` the helpers `load_engine`, `new_seq`, `start`, `step`, `CHECK_OK`.
+- Produces (used by Tasks 7 to 9): `omlx_cache_extract`, `omlx_payload_views`, `omlx_payload_release`, `omlx_cache_restore` with these exact behaviours: extract needs a detached sequence and `tok_begin < tok_end <= cache_tokens` (`OMLX_CACHE_END` means `cache_tokens`), else `OMLX_E_INVALID` `"token range is outside the cache"`; the payload owns host copies named `layers.<i>.keys`/`layers.<i>.values`, shape `[1, kv_heads, tokens, head_dim]`, keys first per layer, and may be read and released on any thread after the engine is freed. Restore needs a detached sequence with an empty cache (`"sequence cache is not empty"`) and at least one block (`"restore needs at least one block"`); a block must hold exactly `2 * num_layers` views of the model dtype, shape and byte size, with the same nonzero token count in every view, else `OMLX_E_CACHE_CORRUPT` with one of `"cache block does not hold two tensors per layer"`, `"cache block has the wrong dtype"`, `"cache block has the wrong shape"`, `"cache block has uneven token counts"`, `"cache block has the wrong byte size"`; the bytes are copied, view names are not read, and a failed restore leaves the cache empty.
+
+- [ ] **Step 1: Write the failing tests**
+
+Create `native/engine/tests/test_engine_contract.cpp`. It pins status codes and messages for misuse, the thread check of every engine and sequence function, payload lifetime across threads, and (Review Focus item 3) float16 and bfloat16 checkpoints:
+
+```cpp
+// SPDX-License-Identifier: Apache-2.0
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#include "mlx/mlx.h"
+
+#include "check.h"
+#include "omlx_engine.h"
+
+#define CHECK_STATUS(call, want)                                                  \
+  do {                                                                            \
+    omlx_status status_ = (call);                                                 \
+    if (status_ != (want)) {                                                      \
+      std::fprintf(stderr, "%s:%d: %s returned %d (%s), want %s\n", __FILE__, __LINE__, \
+                   #call, status_, omlx_last_error(), #want);                     \
+      std::exit(1);                                                               \
+    }                                                                             \
+  } while (0)
+
+static omlx_engine* load_engine() {
+  std::string dir = golden_path("model");
+  omlx_load_params params{sizeof(omlx_load_params), 0, dir.c_str()};
+  omlx_engine* engine = nullptr;
+  CHECK_STATUS(omlx_engine_load(&params, &engine), OMLX_OK);
+  return engine;
+}
+
+static omlx_seq* new_seq(omlx_engine* engine, uint32_t max_tokens) {
+  omlx_seq_params params{sizeof(omlx_seq_params), max_tokens, 0.0f, 0, 0, nullptr, 0};
+  omlx_seq* seq = nullptr;
+  CHECK_STATUS(omlx_seq_new(engine, &params, &seq), OMLX_OK);
+  return seq;
+}
+
+static void runtime_calls_work_without_an_engine() {
+  CHECK(omlx_abi_version() == 0);
+  omlx_rt_config config{sizeof(omlx_rt_config), 0, 0, 0};
+  CHECK_STATUS(omlx_rt_init(&config), OMLX_OK);
+  CHECK(std::strcmp(omlx_last_error(), "") == 0);
+  config.struct_size = 4;
+  CHECK_STATUS(omlx_rt_init(&config), OMLX_E_INVALID);
+  CHECK(std::strcmp(omlx_last_error(), "omlx_rt_config has a struct_size that is too small") == 0);
+  CHECK_STATUS(omlx_rt_init(nullptr), OMLX_E_INVALID);
+
+  omlx_memory_stats stats{sizeof(omlx_memory_stats), 0, 0, 0, 0};
+  omlx_engine* engine = load_engine();
+  CHECK_STATUS(omlx_rt_memory(&stats), OMLX_OK);
+  CHECK(stats.active_bytes >= 82560);
+  CHECK(stats.peak_bytes >= stats.active_bytes);
+  CHECK_STATUS(omlx_engine_free(engine), OMLX_OK);
+}
+
+static void load_reports_bad_model_directories() {
+  omlx_engine* engine = nullptr;
+  std::string missing = golden_path("does-not-exist");
+  omlx_load_params params{sizeof(omlx_load_params), 0, missing.c_str()};
+  CHECK_STATUS(omlx_engine_load(&params, &engine), OMLX_E_INVALID);
+  CHECK(engine == nullptr);
+  CHECK(std::string(omlx_last_error()).find("config.json") != std::string::npos);
+
+  namespace fs = std::filesystem;
+  fs::path dir = fs::temp_directory_path() / "omlx-engine-contract-unsupported";
+  fs::create_directories(dir);
+  std::ofstream(dir / "config.json") << "{\"model_type\": \"qwen3\"}";
+  std::string unsupported = dir.string();
+  params.model_dir = unsupported.c_str();
+  CHECK_STATUS(omlx_engine_load(&params, &engine), OMLX_UNSUPPORTED);
+  CHECK(std::strcmp(omlx_last_error(), "model_type qwen3 is not supported") == 0);
+  fs::remove_all(dir);
+
+  params.model_dir = nullptr;
+  CHECK_STATUS(omlx_engine_load(&params, &engine), OMLX_E_INVALID);
+}
+
+static void describe_reports_the_model_geometry() {
+  omlx_engine* engine = load_engine();
+  omlx_engine_info info{};
+  info.struct_size = sizeof(omlx_engine_info);
+  CHECK_STATUS(omlx_engine_describe(engine, &info), OMLX_OK);
+  CHECK(info.vocab_size == 64);
+  CHECK(info.num_layers == 2);
+  CHECK(info.hidden_size == 32);
+  CHECK(info.num_kv_heads == 2);
+  CHECK(info.head_dim == 8);
+  CHECK(info.kv_dtype == OMLX_DTYPE_FLOAT32);
+  CHECK(info.kv_bytes_per_token == 256);
+  CHECK_STATUS(omlx_engine_free(engine), OMLX_OK);
+}
+
+static void foreign_thread_calls_are_refused() {
+  omlx_engine* engine = load_engine();
+  omlx_seq* seq = new_seq(engine, 4);
+  omlx_status statuses[7] = {};
+  std::string message;
+  std::thread other([&] {
+    omlx_engine_info info{};
+    info.struct_size = sizeof(omlx_engine_info);
+    statuses[0] = omlx_engine_describe(engine, &info);
+    omlx_seq_params params{sizeof(omlx_seq_params), 4, 0.0f, 0, 0, nullptr, 0};
+    omlx_seq* created = nullptr;
+    statuses[1] = omlx_seq_new(engine, &params, &created);
+    uint32_t token = 1;
+    omlx_prefill_result result{sizeof(omlx_prefill_result), 0};
+    statuses[2] = omlx_prefill(seq, &token, 1, &result);
+    uint64_t uid = 0;
+    statuses[3] = omlx_batch_insert(engine, seq, 1, &uid);
+    omlx_token_event event{};
+    size_t n = 0;
+    statuses[4] = omlx_decode_step(engine, &event, 1, &n);
+    message = omlx_last_error();
+    statuses[5] = omlx_seq_free(seq);
+    statuses[6] = omlx_engine_free(engine);
+  });
+  other.join();
+  for (omlx_status status : statuses) CHECK(status == OMLX_E_WRONG_THREAD);
+  CHECK(message == "called from a thread that is not the engine thread");
+
+  uint64_t uid = 0;
+  CHECK_STATUS(omlx_batch_insert(engine, seq, 1, &uid), OMLX_OK);
+  omlx_seq* detached = nullptr;
+  CHECK_STATUS(omlx_batch_remove(engine, uid, &detached), OMLX_OK);
+  CHECK_STATUS(omlx_seq_free(seq), OMLX_OK);
+  CHECK_STATUS(omlx_engine_free(engine), OMLX_OK);
+}
+
+static void misuse_is_reported_and_leaves_state_intact() {
+  omlx_engine* engine = load_engine();
+  omlx_seq* created = nullptr;
+  omlx_seq_params zero{sizeof(omlx_seq_params), 0, 0.0f, 0, 0, nullptr, 0};
+  CHECK_STATUS(omlx_seq_new(engine, &zero, &created), OMLX_E_INVALID);
+  omlx_seq_params cold{sizeof(omlx_seq_params), 4, -1.0f, 0, 0, nullptr, 0};
+  CHECK_STATUS(omlx_seq_new(engine, &cold, &created), OMLX_E_INVALID);
+
+  omlx_seq* a = new_seq(engine, 3);
+  omlx_seq* b = new_seq(engine, 3);
+  omlx_prefill_result result{sizeof(omlx_prefill_result), 0};
+  uint32_t out_of_range[2] = {5, 64};
+  CHECK_STATUS(omlx_prefill(a, out_of_range, 2, &result), OMLX_E_INVALID);
+  CHECK(std::strcmp(omlx_last_error(), "token is out of range") == 0);
+  CHECK_STATUS(omlx_prefill(a, out_of_range, 0, &result), OMLX_E_INVALID);
+  omlx_payload* payload = nullptr;
+  CHECK_STATUS(omlx_cache_extract(a, 0, OMLX_CACHE_END, &payload), OMLX_E_INVALID);
+
+  uint64_t uid_a = 0;
+  uint64_t uid_b = 0;
+  CHECK_STATUS(omlx_batch_insert(engine, a, 64, &uid_a), OMLX_E_INVALID);
+  CHECK_STATUS(omlx_batch_insert(engine, a, 5, &uid_a), OMLX_OK);
+  CHECK_STATUS(omlx_batch_insert(engine, b, 6, &uid_b), OMLX_OK);
+  CHECK(uid_a == 0 && uid_b == 1);
+  CHECK_STATUS(omlx_batch_insert(engine, a, 5, &uid_a), OMLX_E_INVALID);
+  CHECK_STATUS(omlx_prefill(a, out_of_range, 1, &result), OMLX_E_INVALID);
+  CHECK_STATUS(omlx_seq_free(a), OMLX_E_INVALID);
+  CHECK(std::strcmp(omlx_last_error(), "sequence is in the decode batch") == 0);
+  CHECK_STATUS(omlx_engine_free(engine), OMLX_E_INVALID);
+
+  omlx_token_event events[2] = {};
+  size_t n = 0;
+  CHECK_STATUS(omlx_decode_step(engine, events, 1, &n), OMLX_E_OVERFLOW);
+  CHECK(n == 2);
+  CHECK_STATUS(omlx_decode_step(engine, events, 2, &n), OMLX_OK);
+  CHECK(n == 2);
+  CHECK(events[0].uid == 0 && events[1].uid == 1);
+  CHECK(events[0].cache_tokens == 2 && events[1].cache_tokens == 2);
+  CHECK(events[0].finish == OMLX_FINISH_NONE);
+
+  omlx_seq* detached = nullptr;
+  CHECK_STATUS(omlx_batch_remove(engine, 7, &detached), OMLX_E_INVALID);
+  CHECK_STATUS(omlx_batch_remove(engine, uid_a, &detached), OMLX_OK);
+  CHECK(detached == a);
+  CHECK_STATUS(omlx_batch_remove(engine, uid_a, &detached), OMLX_E_INVALID);
+  CHECK_STATUS(omlx_cache_extract(a, 1, 1, &payload), OMLX_E_INVALID);
+  CHECK_STATUS(omlx_cache_extract(a, 0, 3, &payload), OMLX_E_INVALID);
+  CHECK_STATUS(omlx_cache_extract(a, 0, OMLX_CACHE_END, &payload), OMLX_OK);
+  const omlx_tensor_view* views = nullptr;
+  CHECK_STATUS(omlx_payload_views(payload, &views, &n), OMLX_OK);
+  CHECK(n == 4 && views[0].shape[2] == 2);
+  omlx_payload_release(payload);
+
+  CHECK_STATUS(omlx_decode_step(engine, events, 2, &n), OMLX_OK);
+  CHECK_STATUS(omlx_decode_step(engine, events, 2, &n), OMLX_OK);
+  CHECK(n == 1 && events[0].uid == uid_b && events[0].finish == OMLX_FINISH_LENGTH);
+  CHECK_STATUS(omlx_decode_step(engine, nullptr, 0, &n), OMLX_OK);
+  CHECK(n == 0);
+  CHECK_STATUS(omlx_batch_remove(engine, uid_b, &detached), OMLX_E_INVALID);
+
+  CHECK_STATUS(omlx_seq_free(a), OMLX_OK);
+  CHECK_STATUS(omlx_seq_free(b), OMLX_OK);
+  CHECK_STATUS(omlx_engine_free(engine), OMLX_OK);
+}
+
+static void corrupt_blocks_are_rejected() {
+  omlx_engine* engine = load_engine();
+  omlx_seq* source = new_seq(engine, 4);
+  uint32_t prompt[3] = {1, 2, 3};
+  omlx_prefill_result result{sizeof(omlx_prefill_result), 0};
+  CHECK_STATUS(omlx_prefill(source, prompt, 3, &result), OMLX_OK);
+  CHECK(result.cache_tokens == 3);
+  omlx_payload* payload = nullptr;
+  CHECK_STATUS(omlx_cache_extract(source, 0, 3, &payload), OMLX_OK);
+  const omlx_tensor_view* views = nullptr;
+  size_t n = 0;
+  CHECK_STATUS(omlx_payload_views(payload, &views, &n), OMLX_OK);
+
+  omlx_seq* target = new_seq(engine, 4);
+  auto restore_with = [&](auto&& damage) {
+    std::vector<omlx_tensor_view> copy(views, views + n);
+    damage(copy);
+    omlx_cache_block block{sizeof(omlx_cache_block), 0, copy.data(), copy.size()};
+    return omlx_cache_restore(target, &block, 1);
+  };
+  CHECK(restore_with([](auto& v) { v[1].dtype = OMLX_DTYPE_FLOAT16; }) == OMLX_E_CACHE_CORRUPT);
+  CHECK(std::strcmp(omlx_last_error(), "cache block has the wrong dtype") == 0);
+  CHECK(restore_with([](auto& v) { v[0].shape[1] = 4; }) == OMLX_E_CACHE_CORRUPT);
+  CHECK(restore_with([](auto& v) { v[2].shape[2] = 2; }) == OMLX_E_CACHE_CORRUPT);
+  CHECK(restore_with([](auto& v) { v[3].nbytes -= 4; }) == OMLX_E_CACHE_CORRUPT);
+  CHECK(restore_with([](auto& v) { v[3].data = nullptr; }) == OMLX_E_CACHE_CORRUPT);
+  CHECK(restore_with([](auto& v) { v.pop_back(); }) == OMLX_E_CACHE_CORRUPT);
+  CHECK_STATUS(omlx_cache_restore(target, nullptr, 0), OMLX_E_INVALID);
+
+  CHECK(restore_with([](auto&) {}) == OMLX_OK);
+  CHECK(restore_with([](auto&) {}) == OMLX_E_INVALID);
+  CHECK(std::strcmp(omlx_last_error(), "sequence cache is not empty") == 0);
+  omlx_payload* again = nullptr;
+  CHECK_STATUS(omlx_cache_extract(target, 0, OMLX_CACHE_END, &again), OMLX_OK);
+  const omlx_tensor_view* restored = nullptr;
+  size_t m = 0;
+  CHECK_STATUS(omlx_payload_views(again, &restored, &m), OMLX_OK);
+  CHECK(m == n);
+  for (size_t i = 0; i < n; ++i) {
+    CHECK(restored[i].nbytes == views[i].nbytes);
+    CHECK(std::memcmp(restored[i].data, views[i].data, views[i].nbytes) == 0);
+  }
+  omlx_payload_release(again);
+  omlx_payload_release(payload);
+  CHECK_STATUS(omlx_seq_free(source), OMLX_OK);
+  CHECK_STATUS(omlx_seq_free(target), OMLX_OK);
+  CHECK_STATUS(omlx_engine_free(engine), OMLX_OK);
+}
+
+static void payloads_outlive_the_engine_on_another_thread() {
+  omlx_engine* engine = load_engine();
+  omlx_seq* seq = new_seq(engine, 4);
+  uint32_t prompt[2] = {9, 8};
+  omlx_prefill_result result{sizeof(omlx_prefill_result), 0};
+  CHECK_STATUS(omlx_prefill(seq, prompt, 2, &result), OMLX_OK);
+  omlx_payload* payload = nullptr;
+  CHECK_STATUS(omlx_cache_extract(seq, 0, OMLX_CACHE_END, &payload), OMLX_OK);
+  CHECK_STATUS(omlx_seq_free(seq), OMLX_OK);
+  CHECK_STATUS(omlx_engine_free(engine), OMLX_OK);
+
+  size_t bytes = 0;
+  std::thread reader([&] {
+    const omlx_tensor_view* views = nullptr;
+    size_t n = 0;
+    if (omlx_payload_views(payload, &views, &n) == OMLX_OK) {
+      for (size_t i = 0; i < n; ++i) bytes += views[i].nbytes;
+    }
+    omlx_payload_release(payload);
+  });
+  reader.join();
+  CHECK(bytes == 4u * 2u * 2u * 8u * 4u);
+}
+
+static void half_precision_models_keep_their_cache_dtype() {
+  namespace fs = std::filesystem;
+  namespace mx = mlx::core;
+  struct Case {
+    mx::Dtype dtype;
+    uint32_t code;
+    const char* dir;
+  };
+  for (const Case& c : {Case{mx::float16, OMLX_DTYPE_FLOAT16, "omlx-engine-contract-f16"},
+                        Case{mx::bfloat16, OMLX_DTYPE_BFLOAT16, "omlx-engine-contract-bf16"}}) {
+    fs::path dir = fs::temp_directory_path() / c.dir;
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    fs::copy_file(golden_path("model/config.json"), dir / "config.json");
+    std::unordered_map<std::string, mx::array> weights;
+    for (auto& [name, value] : mx::load_safetensors(golden_path("model/model.safetensors")).first) {
+      weights.insert_or_assign(name, mx::astype(value, c.dtype));
+    }
+    mx::save_safetensors((dir / "model.safetensors").string(), weights);
+
+    std::string path = dir.string();
+    omlx_load_params params{sizeof(omlx_load_params), 0, path.c_str()};
+    omlx_engine* engine = nullptr;
+    CHECK_STATUS(omlx_engine_load(&params, &engine), OMLX_OK);
+    omlx_engine_info info{};
+    info.struct_size = sizeof(omlx_engine_info);
+    CHECK_STATUS(omlx_engine_describe(engine, &info), OMLX_OK);
+    CHECK(info.kv_dtype == c.code);
+    CHECK(info.kv_bytes_per_token == 128);
+
+    omlx_seq* source = new_seq(engine, 4);
+    uint32_t prompt[3] = {1, 2, 3};
+    omlx_prefill_result result{sizeof(omlx_prefill_result), 0};
+    CHECK_STATUS(omlx_prefill(source, prompt, 3, &result), OMLX_OK);
+    omlx_payload* payload = nullptr;
+    CHECK_STATUS(omlx_cache_extract(source, 0, OMLX_CACHE_END, &payload), OMLX_OK);
+    const omlx_tensor_view* views = nullptr;
+    size_t n = 0;
+    CHECK_STATUS(omlx_payload_views(payload, &views, &n), OMLX_OK);
+    CHECK(n == 4);
+    for (size_t i = 0; i < n; ++i) {
+      CHECK(views[i].dtype == c.code);
+      CHECK(views[i].nbytes == 2u * 3u * 8u * 2u);
+    }
+
+    omlx_seq* target = new_seq(engine, 4);
+    std::vector<omlx_tensor_view> relabeled(views, views + n);
+    relabeled[0].dtype = OMLX_DTYPE_FLOAT32;
+    omlx_cache_block block{sizeof(omlx_cache_block), 0, relabeled.data(), relabeled.size()};
+    CHECK_STATUS(omlx_cache_restore(target, &block, 1), OMLX_E_CACHE_CORRUPT);
+    block.views = views;
+    CHECK_STATUS(omlx_cache_restore(target, &block, 1), OMLX_OK);
+    uint64_t uid = 0;
+    CHECK_STATUS(omlx_batch_insert(engine, target, 4, &uid), OMLX_OK);
+    omlx_token_event event{};
+    CHECK_STATUS(omlx_decode_step(engine, &event, 1, &n), OMLX_OK);
+    CHECK(n == 1 && event.cache_tokens == 5 && event.token < 64);
+
+    omlx_payload_release(payload);
+    omlx_seq* detached = nullptr;
+    CHECK_STATUS(omlx_batch_remove(engine, uid, &detached), OMLX_OK);
+    CHECK_STATUS(omlx_seq_free(source), OMLX_OK);
+    CHECK_STATUS(omlx_seq_free(target), OMLX_OK);
+    CHECK_STATUS(omlx_engine_free(engine), OMLX_OK);
+    fs::remove_all(dir);
+  }
+}
+
+int main() {
+  runtime_calls_work_without_an_engine();
+  load_reports_bad_model_directories();
+  describe_reports_the_model_geometry();
+  foreign_thread_calls_are_refused();
+  misuse_is_reported_and_leaves_state_intact();
+  corrupt_blocks_are_rejected();
+  payloads_outlive_the_engine_on_another_thread();
+  half_precision_models_keep_their_cache_dtype();
+  std::puts("test_engine_contract ok");
+  return 0;
+}
+```
+
+In `native/engine/tests/test_engine_parity.cpp`, insert before `int main() {`:
+
+```cpp
+struct HostBlock {
+  std::vector<std::vector<uint8_t>> data;
+  std::vector<omlx_tensor_view> views;
+};
+
+static HostBlock copy_out(omlx_seq* seq, uint32_t begin, uint32_t end) {
+  omlx_payload* payload = nullptr;
+  CHECK_OK(omlx_cache_extract(seq, begin, end, &payload));
+  const omlx_tensor_view* views = nullptr;
+  size_t n = 0;
+  CHECK_OK(omlx_payload_views(payload, &views, &n));
+  CHECK(n == 4);
+  CHECK(std::string(views[0].name) == "layers.0.keys");
+  CHECK(std::string(views[3].name) == "layers.1.values");
+  HostBlock block;
+  for (size_t i = 0; i < n; ++i) {
+    CHECK(views[i].dtype == OMLX_DTYPE_FLOAT32);
+    CHECK(views[i].ndim == 4);
+    CHECK(views[i].shape[0] == 1 && views[i].shape[1] == 2 && views[i].shape[3] == 8);
+    CHECK(views[i].shape[2] == end - begin);
+    CHECK(views[i].nbytes == 2u * (end - begin) * 8u * 4u);
+    const uint8_t* bytes = static_cast<const uint8_t*>(views[i].data);
+    block.data.emplace_back(bytes, bytes + views[i].nbytes);
+    block.views.push_back(views[i]);
+  }
+  omlx_payload_release(payload);
+  for (size_t i = 0; i < n; ++i) {
+    block.views[i].data = block.data[i].data();
+    block.views[i].name = nullptr;
+  }
+  return block;
+}
+
+static void restored_cache_continues_with_identical_tokens() {
+  Value golden = read_jsonl("greedy.jsonl").at(0);
+  std::vector<uint32_t> prompt = tokens_of(*golden.find("prompt"));
+  std::vector<uint32_t> want = tokens_of(*golden.find("tokens"));
+
+  omlx_engine* engine = load_engine("model");
+  omlx_seq* first = new_seq(engine, 80);
+  uint64_t uid = start(engine, first, prompt);
+  uint32_t held = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    auto events = step(engine);
+    CHECK(events[0].token == want[i]);
+    held = events[0].cache_tokens;
+  }
+  CHECK(held == 14);
+  omlx_seq* detached = nullptr;
+  CHECK_OK(omlx_batch_remove(engine, uid, &detached));
+  CHECK(detached == first);
+
+  HostBlock head = copy_out(first, 0, 5);
+  HostBlock tail = copy_out(first, 5, held - 1);
+  CHECK_OK(omlx_seq_free(first));
+
+  omlx_seq* second = new_seq(engine, 72);
+  omlx_cache_block blocks[2] = {
+      {sizeof(omlx_cache_block), 0, head.views.data(), head.views.size()},
+      {sizeof(omlx_cache_block), 0, tail.views.data(), tail.views.size()},
+  };
+  CHECK_OK(omlx_cache_restore(second, blocks, 2));
+  uint64_t second_uid = 0;
+  CHECK_OK(omlx_batch_insert(engine, second, want[7], &second_uid));
+  for (size_t i = 8; i < want.size(); ++i) {
+    auto events = step(engine);
+    CHECK(events.size() == 1);
+    CHECK(events[0].uid == second_uid);
+    CHECK(events[0].token == want[i]);
+    CHECK(events[0].cache_tokens == prompt.size() + i + 1);
+  }
+  CHECK_OK(omlx_seq_free(second));
+  CHECK_OK(omlx_engine_free(engine));
+}
+```
+
+and add the call as the last line before `std::puts` in `main`:
+
+```cpp
+  restored_cache_continues_with_identical_tokens();
+```
+
+In `native/engine/tests/CMakeLists.txt`, change the test list line to:
+
+```cmake
+foreach(name test_json test_kv_cache test_llama test_engine_parity test_engine_contract)
+```
+
+- [ ] **Step 2: Build to verify it fails**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && cmake -S native/engine -B native/engine/build/dev -G Ninja -DCMAKE_BUILD_TYPE=Debug && ninja -C native/engine/build/dev -j2 -k 0`
+Expected: FAIL at link time with `undefined reference to 'omlx_cache_extract'`, `'omlx_payload_views'`, `'omlx_payload_release'` and `'omlx_cache_restore'`.
+
+- [ ] **Step 3: Implement extract and restore**
+
+In `native/engine/src/engine.cpp`, add three includes at the top of the include block so it reads:
+
+```cpp
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+```
+
+Insert after `struct omlx_seq { ... };` (before `namespace {`):
+
+```cpp
+struct omlx_payload {
+  std::vector<std::vector<uint8_t>> buffers;
+  std::vector<std::string> names;
+  std::vector<omlx_tensor_view> views;
+};
+```
+
+Insert before the closing `}  // extern "C"` line, after `omlx_batch_remove`. Restore validates every view before it builds the new cache, copies each view into a `malloc` buffer that the MLX array frees, and assigns the cache only at the end, so a failure leaves the sequence untouched:
+
+```cpp
+omlx_status omlx_cache_extract(omlx_seq* seq, uint32_t tok_begin, uint32_t tok_end,
+                               omlx_payload** out) {
+  return omlx::guard([&] {
+    require_detached(seq);
+    require(out != nullptr, "out is null");
+    uint32_t held = cache_tokens(seq);
+    if (tok_end == OMLX_CACHE_END) tok_end = held;
+    require(tok_begin < tok_end && tok_end <= held, "token range is outside the cache");
+    int begin = static_cast<int>(tok_begin);
+    int end = static_cast<int>(tok_end);
+
+    std::vector<mx::array> parts;
+    for (const omlx::KVCache& c : seq->state.cache) {
+      for (const mx::array* a : {&*c.keys, &*c.values}) {
+        parts.push_back(mx::contiguous(
+            mx::slice(*a, {0, 0, begin, 0}, {1, a->shape(1), end, a->shape(3)})));
+      }
+    }
+    mx::eval(parts);
+
+    auto payload = std::make_unique<omlx_payload>();
+    payload->buffers.reserve(parts.size());
+    payload->names.reserve(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+      const mx::array& a = parts[i];
+      const uint8_t* bytes = a.data<uint8_t>();
+      payload->buffers.emplace_back(bytes, bytes + a.nbytes());
+      payload->names.push_back("layers." + std::to_string(i / 2) +
+                               (i % 2 == 0 ? ".keys" : ".values"));
+      omlx_tensor_view view{};
+      view.struct_size = sizeof(omlx_tensor_view);
+      view.dtype = dtype_code(a.dtype());
+      view.ndim = static_cast<uint32_t>(a.ndim());
+      for (size_t d = 0; d < a.ndim(); ++d) {
+        view.shape[d] = static_cast<uint64_t>(a.shape(static_cast<int>(d)));
+      }
+      view.data = payload->buffers.back().data();
+      view.nbytes = a.nbytes();
+      view.name = payload->names.back().c_str();
+      payload->views.push_back(view);
+    }
+    *out = payload.release();
+  });
+}
+
+omlx_status omlx_payload_views(const omlx_payload* payload, const omlx_tensor_view** views,
+                               size_t* n_views) {
+  return omlx::guard([&] {
+    require(payload != nullptr && views != nullptr && n_views != nullptr, "argument is null");
+    *views = payload->views.data();
+    *n_views = payload->views.size();
+  });
+}
+
+void omlx_payload_release(omlx_payload* payload) { delete payload; }
+
+omlx_status omlx_cache_restore(omlx_seq* seq, const omlx_cache_block* blocks, size_t n_blocks) {
+  return omlx::guard([&] {
+    require_detached(seq);
+    require(cache_tokens(seq) == 0, "sequence cache is not empty");
+    require(blocks != nullptr && n_blocks > 0, "restore needs at least one block");
+
+    const omlx::LlamaModel& model = seq->engine->model;
+    const omlx::LlamaConfig& c = model.config();
+    const mx::Dtype dtype = model.dtype();
+    const size_t n_tensors = 2 * static_cast<size_t>(c.num_hidden_layers);
+    auto corrupt = [](const std::string& what) {
+      throw Error(OMLX_E_CACHE_CORRUPT, "cache block " + what);
+    };
+
+    std::vector<std::vector<mx::array>> pieces(n_tensors);
+    uint64_t total = 0;
+    for (size_t b = 0; b < n_blocks; ++b) {
+      require_struct(&blocks[b], "omlx_cache_block");
+      const omlx_cache_block& block = blocks[b];
+      if (block.n_views != n_tensors || block.views == nullptr) {
+        corrupt("does not hold two tensors per layer");
+      }
+      uint64_t tokens = 0;
+      for (size_t t = 0; t < n_tensors; ++t) {
+        const omlx_tensor_view& v = block.views[t];
+        require_struct(&v, "omlx_tensor_view");
+        if (t == 0) tokens = v.shape[2];
+        if (v.dtype != dtype_code(dtype)) corrupt("has the wrong dtype");
+        if (v.ndim != 4 || v.shape[0] != 1 ||
+            v.shape[1] != static_cast<uint64_t>(c.num_key_value_heads) ||
+            v.shape[3] != static_cast<uint64_t>(c.head_dim)) {
+          corrupt("has the wrong shape");
+        }
+        if (v.shape[2] == 0 || v.shape[2] != tokens) corrupt("has uneven token counts");
+        if (v.shape[2] > static_cast<uint64_t>(INT32_MAX) - total) {
+          throw Error(OMLX_E_OVERFLOW, "restored cache is too long");
+        }
+        const uint64_t expected = v.shape[1] * v.shape[2] * v.shape[3] * dtype.size();
+        if (v.data == nullptr || v.nbytes != expected) corrupt("has the wrong byte size");
+
+        std::unique_ptr<void, void (*)(void*)> copy(std::malloc(v.nbytes), &std::free);
+        if (!copy) throw std::bad_alloc();
+        std::memcpy(copy.get(), v.data, v.nbytes);
+        pieces[t].push_back(mx::array(
+            copy.get(),
+            {1, c.num_key_value_heads, static_cast<int>(v.shape[2]), c.head_dim},
+            dtype, [](void* p) { std::free(p); }));
+        (void)copy.release();
+      }
+      total += tokens;
+    }
+
+    std::vector<omlx::KVCache> cache(static_cast<size_t>(c.num_hidden_layers));
+    std::vector<mx::array> state;
+    for (size_t l = 0; l < cache.size(); ++l) {
+      cache[l].keys = mx::concatenate(pieces[2 * l], 2);
+      cache[l].values = mx::concatenate(pieces[2 * l + 1], 2);
+      cache[l].offset = static_cast<int>(total);
+      state.push_back(*cache[l].keys);
+      state.push_back(*cache[l].values);
+    }
+    mx::eval(state);
+    seq->state.cache = std::move(cache);
+  });
+}
+```
+
+- [ ] **Step 4: Build and run the tests**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && cmake -S native/engine -B native/engine/build/dev -G Ninja -DCMAKE_BUILD_TYPE=Debug && ninja -C native/engine/build/dev -j2 && ctest --test-dir native/engine/build/dev --output-on-failure`
+Expected: `100% tests passed, 0 tests failed out of 6`.
+
+- [ ] **Step 5: Run every native test under ASan and UBSan**
+
+Run: `export MLX_ROOT=/tmp/claude-0/s/147748966392/scratchpad/pyref/lib/python3.12/site-packages/mlx && cmake -S native/engine -B native/engine/build/san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DOMLX_ENGINE_SANITIZE=ON && ninja -C native/engine/build/san -j2 && ctest --test-dir native/engine/build/san --output-on-failure && ldd native/engine/build/san/tests/test_engine_contract | grep -cE 'libasan|libubsan'`
+Expected: `100% tests passed, 0 tests failed out of 6`, then `2` (both sanitizer runtimes are linked). LeakSanitizer runs at exit by default; any report fails the test.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add native/engine/src/engine.cpp native/engine/tests
+git commit -m "feat(engine): in-memory cache extract and restore
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YM6xRXK2P89VR6jYATKPNa"
+```
