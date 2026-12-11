@@ -4155,7 +4155,7 @@ python -m pytest -p no:cacheprovider -n 4 -q tests apps/omlx-web/tests 2>&1 | gr
 comm -23 .superpowers/sdd/front-door/failing-head.txt .superpowers/sdd/front-door/failing-base.txt
 ```
 
-Expected: the last command prints nothing (no test fails here that passes at the base). Each run takes tens of minutes on this machine.
+Expected: the last command prints nothing (no test fails here that passes at the base). During planning, at `8762f70` with Tasks 1 to 8 applied, the lists held 917 (head) and 923 (base) node ids and the difference was empty. Each run takes tens of minutes on this machine.
 
 - [ ] **Step 7: Record the result**
 
