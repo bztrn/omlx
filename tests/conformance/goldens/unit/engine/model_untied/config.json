@@ -1,0 +1,19 @@
+{
+  "attention_bias": true,
+  "head_dim": 8,
+  "hidden_size": 24,
+  "intermediate_size": 40,
+  "mlp_bias": true,
+  "model_type": "llama",
+  "num_attention_heads": 2,
+  "num_hidden_layers": 1,
+  "rms_norm_eps": 1e-06,
+  "rope_scaling": {
+    "factor": 2.0,
+    "type": "linear"
+  },
+  "rope_theta": 500.0,
+  "rope_traditional": true,
+  "tie_word_embeddings": false,
+  "vocab_size": 48
+}
