@@ -76,6 +76,7 @@ class StubEngine:
         self.calls: list[tuple] = []
         self.active = 0
         self.closed = threading.Event()
+        self.close_error: Exception | None = None
 
     def active_request_count(self) -> int:
         return self.active
@@ -93,6 +94,8 @@ class StubEngine:
         finally:
             self.active -= 1
             self.closed.set()
+            if self.close_error is not None:
+                raise self.close_error
 
     def stream_chat(self, messages, tools=None, **kwargs):
         self.calls.append(("chat", messages, tools, kwargs))
@@ -535,6 +538,24 @@ def test_delete_ends_a_blocked_generation_with_abort(host_for):
     }
     assert engine.closed.wait(10)
     assert (engine.active, host.pool.entries["llm"].in_use) == (0, 0)
+
+
+def test_lease_is_released_when_closing_the_stream_fails(host_for):
+    engine = StubEngine([out("x", 1, finished=True)])
+    engine.close_error = RuntimeError("abort failed")
+    pool = StubPool({"llm": engine})
+    host = host_for(pool)
+    with host.client.stream(
+        "POST", f"{PREFIX}/generations", json=request("g1")
+    ) as live:
+        received = ""
+        for chunk in live.iter_text():
+            received += chunk
+            if '"finished":true' in received:
+                break
+    assert [name for name, _ in parse_events(received)] == ["queued", "loading", "out"]
+    assert pool.released.wait(10)
+    assert pool.entries["llm"].in_use == 0
 
 
 def test_dropped_connection_aborts_the_generation(host_for):

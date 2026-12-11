@@ -310,10 +310,12 @@ def create_ewp_router(
                 if pending is not None and not pending.done():
                     pending.cancel()
                     await asyncio.wait({pending})
-                if stream is not None:
-                    await stream.aclose()
-                if leased:
-                    await pool.release_engine(body.model)
+                try:
+                    if stream is not None:
+                        await stream.aclose()
+                finally:
+                    if leased:
+                        await pool.release_engine(body.model)
 
     @router.post("/generations")
     async def generations(request: Request) -> Response:
