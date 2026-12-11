@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 aho-corasick.workspace = true
 indexmap.workspace = true
+jsonschema.workspace = true
 memchr.workspace = true
 regex.workspace = true
 serde.workspace = true

@@ -104,7 +104,9 @@ fn union_admits_boolean(types: Option<&[PyValue]>) -> bool {
     })
 }
 
-fn union_keyword_types(spec: &PyDict) -> Option<Vec<PyValue>> {
+/// `_union_keyword_types`: the `type` of every `oneOf`/`anyOf` alternative, or `None` when
+/// there are none or one has no string type.
+pub fn union_keyword_types(spec: &PyDict) -> Option<Vec<PyValue>> {
     let mut alts = Vec::new();
     for group in ["oneOf", "anyOf"] {
         if let Some(PyValue::List(items)) = spec.get_str(group) {
