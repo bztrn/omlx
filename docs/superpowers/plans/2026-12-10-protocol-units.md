@@ -3127,6 +3127,8 @@ pub fn unparse(e: &Expr) -> Result<String, PyErr>;      // ast.unparse(e); Recur
 pub fn str_repr(s: &str) -> String;                     // repr(str)
 ```
 
+**Amendment (ratified during execution):** `Expr` as built also has three leaf variants, `UStr(String)`, `Bytes(Vec<u8>)` and `Imaginary(f64)`, because `unparse` has to print the `u` prefix, the bytes content and the imaginary value, which `Constant(PyValue)` cannot hold. `literal_eval` still returns `Str`, `Opaque("bytes")` and `Opaque("complex")`. `Expr` implements an iterative `Drop`, so consumers match on `&Expr`.
+
 **Semantics:**
 - Tokens: Python 3.12 numbers (decimal with `_`, `0x`/`0o`/`0b`, floats, exponents, `j` imaginary), string literals with prefixes `r`, `u`, `b`, `rb`, `br` (case-insensitive) in single, double and triple quotes with all escapes (`\n`, `\t`, `\xhh`, `\uXXXX`, `\UXXXXXXXX`, `\N{...}` may be rejected as SyntaxError, octal), implicit concatenation of adjacent strings (`'a' 'b'` is `"ab"`; mixing bytes and str is SyntaxError), identifiers per `str.isidentifier` (approximate XID_Start/XID_Continue with `char::is_alphabetic`/`char::is_alphanumeric` plus `_`; rare combining marks are an accepted divergence), operators, and newlines inside brackets. f-strings, lambda, comprehensions, walrus, `await`, `yield` are SyntaxError (accepted divergence, recorded in INVENTORY.md).
 - Precedence is Python's: `if-else` < `or` < `and` < `not` < comparisons < `|` < `^` < `&` < shifts < `+ -` < `* @ / // %` < unary `+ - ~` < `**` (right-assoc, binds tighter than unary on its left: `-2**2` is `-(2**2)`) < await/primary (calls, attributes, subscripts).
