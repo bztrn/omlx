@@ -241,3 +241,84 @@ def test_ewp_sampling_equals_the_chat_route_for_the_same_settings(
     assert list(resolved) == list(expected)
     for key in expected:
         assert (key, resolved[key]) == (key, expected[key])
+
+
+class PublicStandIn:
+    """Stands in for the public app and records every scope it receives."""
+
+    def __init__(self) -> None:
+        self.scopes: list[tuple[str, str | None]] = []
+
+    async def __call__(self, scope, receive, send) -> None:
+        self.scopes.append((scope["type"], scope.get("path")))
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"public"})
+
+
+@pytest.fixture
+def public(monkeypatch):
+    stand_in = PublicStandIn()
+    monkeypatch.setattr(server, "app", stand_in)
+    return stand_in
+
+
+async def test_paths_that_only_start_like_the_engine_prefix_are_public(public):
+    transport = httpx.ASGITransport(app=server.create_worker_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://w") as client:
+        for path in ("/_engineering", "/_engine-x"):
+            response = await client.get(path)
+            assert (response.status_code, response.text) == (200, "public"), path
+    assert public.scopes == [("http", "/_engineering"), ("http", "/_engine-x")]
+
+
+async def test_engine_paths_never_reach_the_public_app(public):
+    transport = httpx.ASGITransport(app=server.create_worker_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://w") as client:
+        answers = [
+            ((await client.get(path)).status_code, path)
+            for path in ("/_engine", "/_engine/", "/_engine/v1/hello")
+        ]
+    assert answers == [
+        (404, "/_engine"),
+        (404, "/_engine/"),
+        (200, "/_engine/v1/hello"),
+    ]
+    assert public.scopes == []
+
+
+async def test_the_lifespan_reaches_the_public_app(public):
+    async def receive():
+        return {"type": "lifespan.startup"}
+
+    async def send(message):
+        raise AssertionError(message)
+
+    await server.create_worker_app()({"type": "lifespan"}, receive, send)
+    assert public.scopes == [("lifespan", None)]
+
+
+async def test_an_engine_websocket_is_closed_by_the_engine_host(public):
+    sent = []
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "websocket",
+        "path": "/_engine/v1/hello",
+        "raw_path": b"/_engine/v1/hello",
+        "root_path": "",
+        "scheme": "ws",
+        "query_string": b"",
+        "headers": [],
+        "server": ("w", 80),
+        "client": ("127.0.0.1", 1),
+        "subprotocols": [],
+    }
+    await server.create_worker_app()(scope, receive, send)
+    assert sent == [{"type": "websocket.close", "code": 1000, "reason": ""}]
+    assert public.scopes == []
