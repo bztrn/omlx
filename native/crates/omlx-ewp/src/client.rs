@@ -243,7 +243,7 @@ pub struct GenerationStream {
     body: Incoming,
     _connection: Connection,
     parser: SseParser,
-    ready: VecDeque<Event>,
+    ready: VecDeque<(Event, String)>,
     terminal_seen: bool,
     keepalives: u64,
 }
@@ -251,8 +251,13 @@ pub struct GenerationStream {
 impl GenerationStream {
     /// The next event; `Ok(None)` once the body ended after the terminal event.
     pub async fn next(&mut self) -> Result<Option<Event>, EwpError> {
+        Ok(self.next_with_data().await?.map(|(event, _)| event))
+    }
+
+    /// The next event with the data text the host sent for it.
+    pub async fn next_with_data(&mut self) -> Result<Option<(Event, String)>, EwpError> {
         loop {
-            if let Some(event) = self.ready.pop_front() {
+            if let Some((event, data)) = self.ready.pop_front() {
                 if self.terminal_seen {
                     return Err(EwpError::Decode(format!(
                         "event '{}' after the terminal event",
@@ -260,7 +265,7 @@ impl GenerationStream {
                     )));
                 }
                 self.terminal_seen = event.is_terminal();
-                return Ok(Some(event));
+                return Ok(Some((event, data)));
             }
             let Some(frame) = self.body.frame().await else {
                 return if self.terminal_seen {
@@ -278,7 +283,7 @@ impl GenerationStream {
                     SseItem::Event { event, data } => {
                         let decoded = Event::decode(&event, &data)
                             .map_err(|error| EwpError::Decode(format!("{event}: {error}")))?;
-                        self.ready.extend(decoded);
+                        self.ready.extend(decoded.map(|decoded| (decoded, data)));
                     }
                 }
             }

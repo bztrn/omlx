@@ -45,6 +45,8 @@ pub enum Fault {
     NoTerminal,
     /// Keep generating to the end after the client closed the stream.
     IgnoreDisconnect,
+    /// Send `new_token_ids: null` in every `out` event, which the schema forbids.
+    NullTokenIds,
 }
 
 #[derive(Debug, Default)]
@@ -310,8 +312,13 @@ async fn generations(State(shared): State<Arc<Shared>>, body: Bytes) -> Response
         if run.phase == Phase::Tokens {
             tokio::time::sleep(TOKEN_INTERVAL).await;
         }
-        let frame = event_frame(&run.step()?).ok()?;
-        Some((frame, run))
+        let event = run.step()?;
+        let frame = if run.shared.fault == Fault::NullTokenIds {
+            null_token_ids_frame(&event)
+        } else {
+            event_frame(&event)
+        };
+        Some((frame.ok()?, run))
     });
     if fault != Fault::IgnoreDisconnect {
         return event_stream_response(frames);
@@ -325,6 +332,17 @@ async fn generations(State(shared): State<Arc<Shared>>, body: Bytes) -> Response
         }
     });
     event_stream_response(stream::poll_fn(move |context| receiver.poll_recv(context)))
+}
+
+fn null_token_ids_frame(event: &Event) -> Result<Bytes, serde_json::Error> {
+    let Event::Out(out) = event else {
+        return event_frame(event);
+    };
+    let mut data = serde_json::to_value(out)?;
+    if let Value::Object(members) = &mut data {
+        members.insert("new_token_ids".to_owned(), Value::Null);
+    }
+    Ok(Bytes::from(format!("event: out\ndata: {data}\n\n")))
 }
 
 async fn delete_generation(

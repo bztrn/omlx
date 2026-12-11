@@ -109,21 +109,21 @@ impl Suite<'_> {
         }
     }
 
-    async fn events(&self, request: &GenerationRequest) -> Result<Vec<Event>, String> {
+    async fn events(&self, request: &GenerationRequest) -> Result<Vec<(Event, String)>, String> {
         let mut stream = self.client.generate(request).await.map_err(text)?;
         let mut events = Vec::new();
-        while let Some(event) = stream.next().await.map_err(text)? {
+        while let Some(event) = stream.next_with_data().await.map_err(text)? {
             events.push(event);
         }
         Ok(events)
     }
 
     async fn finished(&self, request: &GenerationRequest) -> Result<Finished, String> {
-        let events = self.events(request).await?;
+        let (events, raw): (Vec<Event>, Vec<String>) =
+            self.events(request).await?.into_iter().unzip();
         let names: Vec<&str> = events.iter().map(Event::name).collect();
-        for event in &events {
-            let data: Value = serde_json::from_str(&event.data().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+        for (event, raw) in events.iter().zip(&raw) {
+            let data: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let definition = match event {
                 Event::Queued(_) => "Queued",
                 Event::Loading(_) => "Loading",
@@ -275,9 +275,12 @@ impl Suite<'_> {
     }
 
     async fn unknown_model(&self) -> Check {
-        let events = self
+        let events: Vec<Event> = self
             .events(&self.request("unknown", UNKNOWN_MODEL, 4))
-            .await?;
+            .await?
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
         let names: Vec<&str> = events.iter().map(Event::name).collect();
         ensure(names == ["queued", "error"], || format!("events {names:?}"))?;
         match &events[1] {

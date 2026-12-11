@@ -120,3 +120,26 @@ async fn a_host_that_keeps_generating_after_a_drop_fails() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_host_whose_events_break_the_schema_fails() {
+    let (_dir, client) = serve(FakeHost::with_fault(Fault::NullTokenIds));
+    let results = ewp_suite::run(&client, &options(false)).await;
+    let failed: Vec<String> = results
+        .iter()
+        .filter(|result| matches!(result.verdict, Verdict::Fail(_)))
+        .map(|result| result.line())
+        .collect();
+    let schema = "Out schema: /new_token_ids: null is not of type \"array\"";
+    assert_eq!(
+        failed,
+        [
+            format!("FAIL generation_greedy: {schema}"),
+            format!("FAIL generation_deterministic: {schema}"),
+            format!("FAIL completion_input: {schema}"),
+            format!("FAIL drop_aborts: {schema}"),
+            format!("FAIL prepare: {schema}"),
+            format!("FAIL evict: {schema}"),
+        ]
+    );
+}
